@@ -9,7 +9,7 @@ name: SF receipts sync (dashboard -> ledger, daily, NEW + OLD SMC site)
 # «مراقبة المزامنة اليومية» tab of the app shows.
 # The third job fails the run (red X on GitHub) if a site did not run, failed, or ended with dashboard != ledger.
 #
-# Needs: claims-audit-migration-v4.sql AND claims-audit-migration-v5-sync-monitor.sql applied once;
+# Needs: claims-audit-migration-v4.sql, claims-audit-migration-v5-sync-monitor.sql AND claims-audit-migration-v5b-two-sites.sql applied once;
 #        sf_receipt_sync.py + sf_sync_audit.py + sf_ledger_incremental.py + sf_service_ledger.py in the repo ROOT.
 # Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY + the credentials above.
 #          Use a DEDICATED SMC account per site: if a site allows one session per user, a shared account logs the other job out.
@@ -114,10 +114,13 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SF_SITE: ${{ matrix.site }}
-          # the script reads these two names for whichever site it is told to read
-          SMC_RECEIPTS_USERNAME: ${{ matrix.site == 'old' && secrets.SMC_OLD_USERNAME || (secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3) }}
-          SMC_RECEIPTS_PASSWORD: ${{ matrix.site == 'old' && secrets.SMC_OLD_PASSWORD || (secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3) }}
-          SMC_BASE_URL_OVERRIDE: ${{ matrix.site == 'old' && secrets.SMC_OLD_BASE_URL || '' }}
+          # NEW site account (the script reads these only for --site new)
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+          # OLD site account (the script reads these only for --site old and NEVER falls back to the new account)
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
           CARDS: ${{ github.event.inputs.cards || 'P,R01' }}
           LIMIT: ${{ github.event.inputs.limit_decrees || '0' }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true' }}
