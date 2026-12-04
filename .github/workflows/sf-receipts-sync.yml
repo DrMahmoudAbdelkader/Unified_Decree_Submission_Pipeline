@@ -1,17 +1,30 @@
-name: SF receipts sync (dashboard -> ledger, daily)
+name: SF receipts sync (dashboard -> ledger, daily, NEW + OLD SMC site)
 
-# Reads the pending (P) and returned (R01) cards of the SMC dashboard, finds receipts that are NEW or whose TOTAL changed since the
-# last look, reads only those receipts' item rows, and updates audit_sf_service_lines (line level) + the receipt registry.
-# Needs: claims-audit-migration-v4.sql applied once; sf_receipt_sync.py + sf_ledger_incremental.py + sf_service_ledger.py in the repo ROOT.
-# Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY (same as the other workflows) and SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD
-#          (falls back to SMC_USERNAME_3 / SMC_PASSWORD_3 if those are the names your repo uses).
-#          Prefer a DEDICATED SMC account: if the site allows one session per user, a shared account will log the other job out.
+# Two independent SMC sessions, one after the other:
+#   1) NEW site  - credentials  SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD   (falls back to SMC_USERNAME_3 / SMC_PASSWORD_3)
+#   2) OLD site  - credentials  SMC_OLD_USERNAME / SMC_OLD_PASSWORD             (+ optional SMC_OLD_BASE_URL if the old site has another address)
+# Each session reads the pending (P) and returned (R01) cards of ITS dashboard, finds receipts that are NEW or whose TOTAL changed since the last look,
+# reads only those receipts' item rows, and updates audit_sf_service_lines (line level) + the receipt registry. Every receipt it touches is also logged
+# (audit_sf_ingest_actions) and the dashboard figures are compared with the ledger afterwards (audit_sf_ingest_log.verified) - this is what the
+# «مراقبة المزامنة اليومية» tab of the app shows.
+# The third job fails the run (red X on GitHub) if a site did not run, failed, or ended with dashboard != ledger.
+#
+# Needs: claims-audit-migration-v4.sql AND claims-audit-migration-v5-sync-monitor.sql applied once;
+#        sf_receipt_sync.py + sf_sync_audit.py + sf_ledger_incremental.py + sf_service_ledger.py in the repo ROOT.
+# Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY + the credentials above.
+#          Use a DEDICATED SMC account per site: if a site allows one session per user, a shared account logs the other job out.
+#          If the OLD-site secrets are missing the old session is skipped with a warning (the new site still runs).
 
 on:
   schedule:
     - cron: '0 20 * * *'          # 20:00 UTC (~22:00/23:00 Cairo). After the 19:30 SMC snapshot, before the 23:00 nightly chain.
   workflow_dispatch:
     inputs:
+      sites:
+        description: 'Which site(s) to read'
+        type: choice
+        options: [both, new, old]
+        default: both
       dry_run:
         description: 'Read everything, show what would change, write nothing'
         type: boolean
@@ -22,6 +35,10 @@ on:
         default: false
       deep:
         description: 'Check every decree even if its card row did not change'
+        type: boolean
+        default: false
+      reconcile:
+        description: 'Also compare EVERY dashboard tab (A01 A02 A0 PAID P R01) with the ledger and add receipts missing from the loaded data (run once per site, then e.g. weekly)'
         type: boolean
         default: false
       cards:
@@ -40,9 +57,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      sites: ${{ steps.p.outputs.sites }}
+    steps:
+      - id: p
+        run: |
+          S="${{ github.event.inputs.sites || 'both' }}"
+          case "$S" in
+            new)  echo 'sites=["new"]' >> "$GITHUB_OUTPUT" ;;
+            old)  echo 'sites=["old"]' >> "$GITHUB_OUTPUT" ;;
+            *)    echo 'sites=["new","old"]' >> "$GITHUB_OUTPUT" ;;
+          esac
+
   sync:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false            # the old site still runs if the new one fails (and vice versa)
+      max-parallel: 1             # one session at a time: both write the same ledger
+      matrix:
+        site: ${{ fromJSON(needs.plan.outputs.sites) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,30 +91,72 @@ jobs:
       - name: Install dependencies
         run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
 
-      - name: Sync receipts
+      - name: Pick this site's credentials
+        id: creds
+        env:
+          SITE: ${{ matrix.site }}
+          OLD_U: ${{ secrets.SMC_OLD_USERNAME }}
+          OLD_P: ${{ secrets.SMC_OLD_PASSWORD }}
+          NEW_U: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          NEW_P: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+        run: |
+          if [ "$SITE" = "old" ]; then U="$OLD_U"; P="$OLD_P"; else U="$NEW_U"; P="$NEW_P"; fi
+          if [ -z "$U" ] || [ -z "$P" ]; then
+            echo "::warning::No credentials for the $SITE SMC site (secrets missing) - this session is skipped."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync receipts (${{ matrix.site }} site)
+        if: steps.creds.outputs.ok == 'true'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
-          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+          SF_SITE: ${{ matrix.site }}
+          # the script reads these two names for whichever site it is told to read
+          SMC_RECEIPTS_USERNAME: ${{ matrix.site == 'old' && secrets.SMC_OLD_USERNAME || (secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3) }}
+          SMC_RECEIPTS_PASSWORD: ${{ matrix.site == 'old' && secrets.SMC_OLD_PASSWORD || (secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3) }}
+          SMC_BASE_URL_OVERRIDE: ${{ matrix.site == 'old' && secrets.SMC_OLD_BASE_URL || '' }}
           CARDS: ${{ github.event.inputs.cards || 'P,R01' }}
           LIMIT: ${{ github.event.inputs.limit_decrees || '0' }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true' }}
           PLAN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.plan_only == 'true' }}
           DEEP: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deep == 'true' }}
+          RECONCILE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.reconcile == 'true' }}
           NOTE: ${{ github.event.inputs.note || '' }}
         run: |
-          ARGS="--cards $CARDS --limit-decrees $LIMIT --report receipt_actions.csv"
-          [ "$DRY"  = "true" ] && ARGS="$ARGS --dry-run"
-          [ "$PLAN" = "true" ] && ARGS="$ARGS --plan-only"
-          [ "$DEEP" = "true" ] && ARGS="$ARGS --deep"
+          ARGS="--site $SF_SITE --cards $CARDS --limit-decrees $LIMIT --report receipt_actions_$SF_SITE.csv"
+          [ "$DRY"       = "true" ] && ARGS="$ARGS --dry-run"
+          [ "$PLAN"      = "true" ] && ARGS="$ARGS --plan-only"
+          [ "$DEEP"      = "true" ] && ARGS="$ARGS --deep"
+          [ "$RECONCILE" = "true" ] && ARGS="$ARGS --reconcile"
           python sf_receipt_sync.py $ARGS --note "$NOTE"
 
       - name: Keep the per-receipt decisions
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: receipt-actions
-          path: receipt_actions.csv
+          name: receipt-actions-${{ matrix.site }}
+          path: receipt_actions_${{ matrix.site }}.csv
           if-no-files-found: ignore
           retention-days: 14
+
+  health:
+    # turns the run red when a site did not run / failed / ended with dashboard != ledger (skipped for dry runs and single-site manual runs)
+    needs: [plan, sync]
+    if: always() && !(github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Check the audit log
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SITES: ${{ join(fromJSON(needs.plan.outputs.sites), ',') }}
+        run: python sf_sync_audit.py --check --sites "$SITES" --max-age-hours 3
