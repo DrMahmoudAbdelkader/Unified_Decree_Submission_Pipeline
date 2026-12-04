@@ -23,9 +23,18 @@ The rule for every receipt (registry table audit_sf_receipts)
     marked removed before, back in the list ................ REAPPEARED -> read again
 Because the state is kept in the database, a run that stops half way simply continues on the next run (nothing to resume by hand).
 
-Needs: sf_ledger_incremental.py + sf_service_ledger.py in the same folder, requests, beautifulsoup4, pandas.
-Env:   SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD   (or SMC_DASHBOARD_USERNAME/PASSWORD, or SMC_USERNAME_3 / SMC_PASSWORD_3)
-       SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY         (not needed with --store local)
+Two SMC sites (v5):  --site new (default) reads the current dashboard, --site old reads the older dashboard with its OWN account.
+  new : SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD (or SMC_DASHBOARD_*, or SMC_USERNAME_3 / SMC_PASSWORD_3),  SMC_BASE_URL
+  old : SMC_OLD_USERNAME / SMC_OLD_PASSWORD  (never falls back to the new account),  SMC_OLD_BASE_URL (if the old site has another address),
+        SMC_OLD_HOSPITAL_ID / SMC_OLD_HOSPITAL_TYPES (optional, default = the new site's values)
+Every line stored by a run is tagged source_site = new | old (the delivered data stays 'baseline').
+Every non-dry run writes ONE audit_sf_ingest_log row (also when nothing changed), one audit_sf_ingest_actions row per receipt that was added / changed /
+removed / back-filled, and verifies the dashboard totals against the ledger (verified / verify_diff / cards)  -> «مراقبة المزامنة اليومية» tab.
+--reconcile: follows EVERY dashboard tab (A01 A02 A0 PAID P R01), re-checks every decree and adds receipts the loaded data never had (action 'backfill').
+
+Needs: sf_ledger_incremental.py + sf_sync_audit.py + sf_service_ledger.py in the same folder, requests, beautifulsoup4, pandas.
+       claims-audit-migration-v4.sql, -v5-sync-monitor.sql and -v5b-two-sites.sql applied once.
+Env:   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY         (not needed with --store local)
        SMC_BASE_URL (default https://smc.smcegy.com), SMC_HOSPITAL_ID (default 102233), SMC_HOSPITAL_TYPES (default 1)
 
 Examples
@@ -34,6 +43,8 @@ Examples
   python sf_receipt_sync.py                                  # the daily run
   python sf_receipt_sync.py --deep                           # ignore the decree-level shortcut (weekly safety net; also automatic every 7 days)
   python sf_receipt_sync.py --cards P,R01,A02                # also follow other cards
+  python sf_receipt_sync.py --site old                       # the older dashboard (own credentials)
+  python sf_receipt_sync.py --site new --reconcile           # every tab vs the ledger; adds receipts missing from the loaded data
 """
 import argparse, datetime as dt, hashlib, json, os, re, sys, time
 from urllib.parse import quote
@@ -43,10 +54,13 @@ import requests
 from bs4 import BeautifulSoup
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sf_sync_audit as audit              # audit trail + verification
 import sf_ledger_incremental as L          # load_lines / build_pieces / MemoryStore / SupabaseStore (same allocation rules as the ledger)
 
 BASE_URL_DEFAULT = 'https://smc.smcegy.com'
 FINAL_STATUSES = {'M1'}            # receipts in these statuses are no longer followed by the "departed" sweep (override: --final-statuses)
+ALL_CARDS = ['A01', 'A02', 'A0', 'PAID', 'P', 'R01']      # every tab of the dashboard (used by --reconcile)
+DATE_FROM_DEFAULT = {'new': '2026-01-15', 'old': '2020-01-01'}
 EXPORT_COLS = ['ID_Number', 'Decree_Number', 'Receipt_ID', 'Item_Name', 'Quantity', 'Unit', 'Price', 'Dispensing_Date', 'Notes']
 
 _AR = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
@@ -286,14 +300,15 @@ class SMC:
 class LocalRegistry:
     """JSON file in --state-dir (offline rehearsal and tests). Same behaviour as the Supabase tables."""
     name = 'local'
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, site='new'):
+        self.site = site
         os.makedirs(state_dir, exist_ok=True); self.f = os.path.join(state_dir, 'registry.json')
         s = json.load(open(self.f, encoding='utf-8')) if os.path.exists(self.f) else {}
         self.receipts, self.decrees, self.events = s.get('receipts', {}), s.get('decrees', {}), s.get('events', [])
     def commit(self): json.dump({'receipts': self.receipts, 'decrees': self.decrees, 'events': self.events}, open(self.f, 'w', encoding='utf-8'), ensure_ascii=False)
     def receipts_of_decrees(self, decrees):
-        ds = set(decrees); return [dict(r) for r in self.receipts.values() if r['decree_number'] in ds]
-    def decree_states(self, decrees): return {d: dict(self.decrees[d]) for d in decrees if d in self.decrees}
+        ds = set(decrees); return [dict(r) for r in self.receipts.values() if r['decree_number'] in ds and (r.get('source_site') or 'new') == self.site]
+    def decree_states(self, decrees): return {d: dict(self.decrees[d]) for d in decrees if d in self.decrees and (self.decrees[d].get('source_site') or 'new') == self.site}
     def upsert_receipts(self, rows):
         for r in rows: self.receipts.setdefault(r['receipt_id'], {}).update(r)
     def upsert_decrees(self, rows):
@@ -301,13 +316,24 @@ class LocalRegistry:
     def add_events(self, rows): self.events += rows
     def open_receipts(self, exclude_decrees, final_statuses, limit):
         ex = set(exclude_decrees)
-        c = [r for r in self.receipts.values() if not r.get('removed_at') and r['decree_number'] not in ex and (r.get('status') or '') not in final_statuses]
+        c = [r for r in self.receipts.values() if not r.get('removed_at') and r['decree_number'] not in ex and (r.get('status') or '') not in final_statuses
+             and (r.get('source_site') or 'new') == self.site]
         return sorted(c, key=lambda r: r.get('last_seen') or '')[:limit]
 
 class SupabaseRegistry:
     name = 'supabase'
-    def __init__(self, store):
-        self.s = store                                    # reuse the ledger store's retrying HTTP helper
+    def __init__(self, store, site='new'):
+        self.s = store; self.site = site                  # reuse the ledger store's retrying HTTP helper
+    def preflight(self):
+        need = {'audit_sf_receipts?select=source_site&limit=1': 'claims-audit-migration-v5b-two-sites.sql (audit_sf_receipts.source_site)',
+                'audit_sf_decree_state?select=source_site&limit=1': 'claims-audit-migration-v5b-two-sites.sql (audit_sf_decree_state.source_site)',
+                'audit_sf_ingest_actions?select=id&limit=1': 'claims-audit-migration-v5-sync-monitor.sql (audit_sf_ingest_actions)',
+                'audit_sf_ingest_log?select=site,status,verified,cards&limit=1': 'claims-audit-migration-v5-sync-monitor.sql (audit_sf_ingest_log columns)'}
+        bad = []
+        for path, what in need.items():
+            try: self.s._req('GET', path)
+            except Exception: bad.append(what)
+        if bad: sys.exit('Database not ready - run once in the Supabase SQL editor: ' + ' ; '.join(sorted(set(bad))))
     def _get_all(self, path):
         out, off = [], 0
         while True:
@@ -317,12 +343,12 @@ class SupabaseRegistry:
     def commit(self): pass
     def receipts_of_decrees(self, decrees):
         out = []
-        for c in chunks(decrees, 60): out += self._get_all('audit_sf_receipts?select=*&order=receipt_id.asc&decree_number=in.(' + ','.join(c) + ')')
+        for c in chunks(decrees, 60): out += self._get_all(f'audit_sf_receipts?select=*&order=receipt_id.asc&source_site=eq.{self.site}&decree_number=in.(' + ','.join(c) + ')')
         return out
     def decree_states(self, decrees):
         out = {}
         for c in chunks(decrees, 80):
-            for r in self.s._req('GET', 'audit_sf_decree_state?select=*&decree_number=in.(' + ','.join(c) + ')').json(): out[r['decree_number']] = r
+            for r in self.s._req('GET', f'audit_sf_decree_state?select=*&source_site=eq.{self.site}&decree_number=in.(' + ','.join(c) + ')').json(): out[r['decree_number']] = r
         return out
     def _upsert(self, table, key, rows):
         for c in chunks(rows, 500):
@@ -340,29 +366,45 @@ class SupabaseRegistry:
             for x in g.values(): self.s._req('POST', 'audit_sf_receipt_events', data=json.dumps(x), headers={'Prefer': 'return=minimal'})
     def open_receipts(self, exclude_decrees, final_statuses, limit):
         fin = ','.join(f'"{x}"' for x in sorted(final_statuses)) or '""'
-        rows = self.s._req('GET', f'audit_sf_receipts?select=*&removed_at=is.null&status=not.in.({fin})&order=last_seen.asc&limit={limit + len(exclude_decrees)}').json()
+        rows = self.s._req('GET', f'audit_sf_receipts?select=*&removed_at=is.null&source_site=eq.{self.site}&status=not.in.({fin})&order=last_seen.asc&limit={limit + len(exclude_decrees)}').json()
         ex = set(exclude_decrees); return [r for r in rows if r['decree_number'] not in ex][:limit]
 
 
 # ═════════════════════════════ ledger access scoped to receipts ═════════════════════════════
+def _nz(x):
+    try:
+        x = float(x); return 0.0 if x != x else x
+    except (TypeError, ValueError): return 0.0
+
 def stored_lines(store, rids):
-    """rid -> {line_key: (content_hash, first_seen, removed(bool), line_value)} for the given receipts (piece 0 of every stored line)."""
+    """rid -> {line_key: (content_hash, first_seen, removed(bool), line_value, source_site, quantity)} for the given receipts (piece 0 of every stored line)."""
     rids = list(rids); out = {r: {} for r in rids}
     if not rids: return out
     if store.name == 'local':
         z = store.lines[(store.lines.piece_no == 0) & store.lines.receipt_id.isin(set(rids))]
-        for k, h, fs, ra, v, rid in zip(z.line_key, z.content_hash, z.first_seen, z.removed_at, z.line_value, z.receipt_id):
-            out[rid][k] = (h, fs, ra is not None and not pd.isna(ra), float(v))
+        ss = z['source_site'] if 'source_site' in z.columns else [None] * len(z)
+        qq = z['quantity'] if 'quantity' in z.columns else [None] * len(z)
+        for k, h, fs, ra, v, rid, s_, q in zip(z.line_key, z.content_hash, z.first_seen, z.removed_at, z.line_value, z.receipt_id, ss, qq):
+            out[rid][k] = (h, fs, ra is not None and not pd.isna(ra), float(v), None if s_ is None or pd.isna(s_) else s_, _nz(q))
         return out
     for c in chunks(rids, 50):
         off = 0
         while True:
-            rows = store._req('GET', 'audit_sf_service_lines?select=line_key,receipt_id,content_hash,first_seen,removed_at,line_value&piece_no=eq.0'
+            rows = store._req('GET', 'audit_sf_service_lines?select=line_key,receipt_id,content_hash,first_seen,removed_at,line_value,source_site,quantity&piece_no=eq.0'
                                      f'&order=line_key.asc&limit=1000&offset={off}&receipt_id=in.(' + ','.join(c) + ')').json()
-            for x in rows: out[x['receipt_id']][x['line_key']] = (x['content_hash'], x['first_seen'], x['removed_at'] is not None, float(x['line_value']))
+            for x in rows: out[x['receipt_id']][x['line_key']] = (x['content_hash'], x['first_seen'], x['removed_at'] is not None, float(x['line_value']), x.get('source_site'), _nz(x.get('quantity')))
             if len(rows) < 1000: break
             off += 1000
     return out
+
+def ledger_view(store, rids):
+    """{rid: {lines, units, value}} of the ACTIVE lines the ledger holds now (same shape as audit.ledger_receipts)."""
+    rids = [str(r) for r in rids]
+    if store.name == 'local':
+        z = store.lines[(store.lines.piece_no == 0) & store.lines.removed_at.isna() & store.lines.receipt_id.isin(set(rids))]
+        return {str(rid): {'lines': int(len(g)), 'units': float(pd.to_numeric(g.quantity, errors='coerce').fillna(0).sum()), 'value': float(g.line_value.astype(float).sum())}
+                for rid, g in z.groupby('receipt_id')}
+    return audit.ledger_receipts(audit.Client(), rids)
 
 def update_meta(store, patch):
     """Merge into audit_settings['sf_ledger'] (the module's banner) without wiping what the export-based run wrote."""
@@ -389,7 +431,7 @@ def decide(rec, reg, ledger, tol):
     if (reg.get('status') or '') != (rec['status'] or ''): return 'STATUS', float(reg['receipt_value'])
     return 'SAME', float(reg['receipt_value'])
 
-NEEDS_READ = {'NEW', 'EDITED', 'REAPPEARED'}
+NEEDS_READ = {'NEW', 'EDITED', 'REAPPEARED', 'BACKFILL'}   # BACKFILL = --reconcile: known receipt whose lines are missing from the ledger
 
 
 # ═════════════════════════════ the run ═════════════════════════════
@@ -418,10 +460,10 @@ def investigate(smc, items_todo, ctx):
             rows.append({'ID_Number': pid, 'Decree_Number': decree, 'Receipt_ID': rid, **i})
     return pd.DataFrame(rows, columns=EXPORT_COLS), info
 
-def apply_lines(store, df, read_rids, removed_rids, ctx):
+def apply_lines(store, df, read_rids, removed_rids, ctx, cardmap):
     """Reconcile the lines of the receipts that were read (and mark the lines of vanished receipts as removed).
-    -> per-receipt counters {rid: [new, changed, removed]}"""
-    per = {}
+    -> per-receipt counters {rid: [new, changed, removed]};  ctx.rstat[rid] = {'lines','units'} = what the receipt holds AFTER this step."""
+    per = {}; ctx.rstat = {}
     info, P, key_rid, A = {}, [], {}, None
     if len(df):
         A, st = L.load_lines([df]); P, info, st2 = L.build_pieces(A)
@@ -437,6 +479,11 @@ def apply_lines(store, df, read_rids, removed_rids, ctx):
     for k in changed: per.setdefault(key_rid[k], [0, 0, 0])[1] += 1
     for k in gone: per.setdefault(gone_rid[k], [0, 0, 0])[2] += 1
     for k, rid in gone_whole: per.setdefault(rid, [0, 0, 0])[2] += 1
+    for v in info.values():
+        o = ctx.rstat.setdefault(v['rid'], {'lines': 0, 'units': 0.0}); o['lines'] += 1; o['units'] = round(o['units'] + _nz(v['qty']), 4)
+    for rid in removed_rids:
+        act = [v for v in stored.get(rid, {}).values() if not v[2]]
+        ctx.rstat[rid] = {'lines': len(act), 'units': round(sum(_nz(v[5]) for v in act), 4)}
     ctx.v_new += sum(info[k]['value'] for k in new); ctx.v_changed += sum(info[k]['value'] for k in changed)
     ctx.v_removed += sum(state[k][3] for k in gone) + sum(stored[rid][k][3] for k, rid in gone_whole)
     ctx.n_new += len(new); ctx.n_changed += len(changed); ctx.n_removed += len(gone) + len(gone_whole)
@@ -448,8 +495,10 @@ def apply_lines(store, df, read_rids, removed_rids, ctx):
         if info[k]['main'].isoformat() < cutoff: ctx.late += 1; ctx.late_value += info[k]['value']
     if ctx.write:
         first = {k: state[k][1] for k in changed}
+        origin = {k: state[k][4] or 'baseline' for k in changed}      # an edited line keeps the origin it was first stored with
         touch = set(new) | set(changed)
-        rows = [{**p, 'first_seen': first.get(p['line_key'], ctx.today.isoformat()), 'run_id': ctx.run_id, 'removed_at': None} for p in P if p['line_key'] in touch]
+        rows = [{**p, 'first_seen': first.get(p['line_key'], ctx.today.isoformat()), 'run_id': ctx.run_id, 'removed_at': None,
+                 'source_site': origin.get(p['line_key'], ctx.site), 'card_flag': cardmap.get(p['receipt_id'])} for p in P if p['line_key'] in touch]
         if changed: store.delete_keys(changed)
         store.insert(rows)
         mark = gone + [k for k, _ in gone_whole]
@@ -457,7 +506,7 @@ def apply_lines(store, df, read_rids, removed_rids, ctx):
     return per
 
 def process_chunk(ctx, smc, store, reg, chunk):
-    """chunk: [(decree, meta)] -> reads the receipt lists, decides, reads items where needed, writes ledger + registry."""
+    """chunk: [(decree, meta)] -> reads the receipt lists, decides, reads items where needed, writes ledger + registry + audit actions."""
     today = ctx.today.isoformat(); lists = {}; err0 = len(ctx.errors)
     for decree, meta in chunk:
         try: lst = smc.receipts_list(decree)
@@ -465,31 +514,52 @@ def process_chunk(ctx, smc, store, reg, chunk):
         if lst is None: ctx.errors.append({'receipt_id': '', 'decree_number': decree, 'why': 'receipt list not readable'}); continue
         lists[decree] = lst
     if not lists: return
+    metas = dict(chunk)
     regrows = {r['receipt_id']: r for r in reg.receipts_of_decrees(list(lists))}
     rids_seen = {r['receipt_id'] for lst in lists.values() for r in lst}
     unknown = [rid for rid in rids_seen if rid not in regrows]
-    ledger = stored_lines(store, unknown)
+    ledger = stored_lines(store, rids_seen if ctx.reconcile else unknown)       # --reconcile checks the ledger for EVERY listed receipt
+    recent_from = (ctx.today - dt.timedelta(days=ctx.backfill_days)).isoformat()
     todo, plan = [], []
     for decree, lst in lists.items():
-        meta = dict(next(m for d, m in chunk if d == decree))
+        meta = dict(metas[decree])
         for rec in lst:
-            action, old = decide(rec, regrows.get(rec['receipt_id']), ledger.get(rec['receipt_id']), ctx.tol)
+            rid = rec['receipt_id']
+            action, old = decide(rec, regrows.get(rid), ledger.get(rid), ctx.tol)
+            if ctx.reconcile and action in ('SAME', 'STATUS'):                  # known receipt: does the ledger really hold it?
+                act = [v[3] for v in (ledger.get(rid) or {}).values() if not v[2]]
+                if not act: action = 'BACKFILL'
+                elif abs(sum(act) - rec['value']) > max(ctx.tol, audit.TOL_RECEIPT): action, old = 'EDITED', sum(act)
             plan.append((decree, meta, rec, action, old))
             ctx.count[action] = ctx.count.get(action, 0) + 1
             if action in NEEDS_READ: todo.append((decree, meta, rec, action))
+            if meta.get('card'): ctx.dash[rid] = {'card': meta['card'], 'decree': decree, 'total': rec['value']}
         listed = {x['receipt_id'] for x in lst}
         for rid, r in regrows.items():                                    # receipts we know that are gone from this decree
             if r['decree_number'] == decree and rid not in listed and not r.get('removed_at'):
                 plan.append((decree, meta, {'receipt_id': rid, 'value': r.get('receipt_value'), 'status': r.get('status')}, 'REMOVED', r.get('receipt_value')))
                 ctx.count['REMOVED'] = ctx.count.get('REMOVED', 0) + 1
     for decree, meta, rec, action, old in plan:
-        ctx.actions.append({'receipt_id': rec['receipt_id'], 'decree_number': decree, 'action': action, 'old_value': old, 'new_value': rec.get('value'),
+        ctx.actions.append({'site': ctx.site, 'receipt_id': rec['receipt_id'], 'decree_number': decree, 'action': action, 'old_value': old, 'new_value': rec.get('value'),
                             'status': rec.get('status'), 'card': meta.get('card')})
     if ctx.plan_only: return
     df, info = investigate(smc, todo, ctx)
     read_rids = list(info)
     removed_rids = [rec['receipt_id'] for _, _, rec, a, _ in plan if a == 'REMOVED']
-    per = apply_lines(store, df, read_rids, removed_rids, ctx)
+    per = apply_lines(store, df, read_rids, removed_rids, ctx, {rec['receipt_id']: meta.get('card') for _, meta, rec, _, _ in plan})
+    for decree, meta, rec, action, old in plan:                           # audit trail: one row per receipt that really changed the ledger
+        rid = rec['receipt_id']; stt = ctx.rstat.get(rid, {})
+        if action == 'REMOVED':
+            ctx.aud.append(audit.action(rid, 'removed', decree=decree, lines=stt.get('lines', 0), units=stt.get('units'), before=old, note='gone from the decree receipt list'))
+        elif action in NEEDS_READ and rid in info:
+            i = info[rid]
+            if action in ('NEW', 'BACKFILL', 'REAPPEARED'):
+                late_entry = (rec.get('registered_at') or '9999')[:10] < recent_from
+                kind = 'backfill' if (action == 'BACKFILL' or (ctx.reconcile and late_entry)) else 'new'
+            else: kind = 'changed'
+            ctx.aud.append(audit.action(rid, kind, card=meta.get('card'), decree=decree, lines=i['items'], units=stt.get('units'),
+                                        before=old if kind == 'changed' else None, after=i['sum'],
+                                        note=('reappeared on the dashboard' if action == 'REAPPEARED' else None) or (i['note'] or None)))
     if not ctx.write: return
     # —— registry + events (written after the lines, so a crash in between just repeats this chunk) ——
     rrows, events = [], []
@@ -502,7 +572,7 @@ def process_chunk(ctx, smc, store, reg, chunk):
         i = info.get(rid)
         row = {'receipt_id': rid, 'decree_number': decree, 'patient_id': (i or {}).get('patient_id') or meta.get('patient_id') or (prev or {}).get('patient_id'),
                'status': rec['status'], 'status_text': rec['status_text'], 'card': meta.get('card') or (prev or {}).get('card'), 'receipt_value': rec['value'],
-               'claim_no': rec['claim_no'] or None, 'registered_at': rec['registered_at'], 'last_seen': today, 'removed_at': None}
+               'claim_no': rec['claim_no'] or None, 'registered_at': rec['registered_at'], 'last_seen': today, 'removed_at': None, 'source_site': ctx.site}
         if prev is None: row['first_seen'] = today
         if i:
             row.update(items_count=i['items'], items_value=i['sum'], last_investigated=today,
@@ -511,11 +581,13 @@ def process_chunk(ctx, smc, store, reg, chunk):
         if action == 'SEEDED':      # lines already in the ledger (old exports): remember them as "investigated", no page read
             row.update(items_count=sum(1 for v in ledger.get(rid, {}).values() if not v[2]), items_value=old, investigations=0,
                        note='already in the ledger (old exports); total matched')
-        if action != 'SAME': events.append(ev(ctx, rid, decree, row['patient_id'], action, old, rec['value'], (prev or {}).get('status'), rec['status'], n, None))
+        if action != 'SAME':
+            events.append(ev(ctx, rid, decree, row['patient_id'], 'NEW' if action == 'BACKFILL' else action, old, rec['value'], (prev or {}).get('status'), rec['status'], n,
+                             'backfill: missing from the ledger' if action == 'BACKFILL' else None))
         rrows.append(row)
     reg.upsert_receipts(rrows); reg.add_events(events)
     bad = {e['decree_number'] for e in ctx.errors[err0:]}          # a decree with an unread receipt must be looked at again next run
-    reg.upsert_decrees([{'decree_number': d, 'sig': m.get('sig'), 'receipts_n': len(lists[d]), 'checked_at': today}
+    reg.upsert_decrees([{'decree_number': d, 'sig': m.get('sig'), 'receipts_n': len(lists[d]), 'checked_at': today, 'source_site': ctx.site}
                         for d, m in chunk if d in lists and m.get('sig') and d not in bad])
     reg.commit(); store.commit()
 
@@ -531,6 +603,8 @@ def scan_cards(smc, a, ctx):
         rows, total = smc.card_rows(flag, a.date_from, a.date_to)
         ctx.log(f'card {flag}: {len(rows)} rows read (page footer says {total}; summary page says {summ[0] if summ else "?"} invoices'
                 f'{f", cost {summ[1]:,.0f}" if summ and summ[1] is not None else ""})')
+        ctx.card_info[flag] = {'rows': len(rows), 'footer_total': total, 'invoices': summ[0] if summ else None, 'cost': summ[1] if summ else None,
+                               'invoice_value': round(sum(r['invoice_value'] or 0 for r in rows), 2)}
         if len(rows) != total: ctx.log(f'   WARNING card {flag}: rows read ({len(rows)}) differ from the footer total ({total}) — some pages may have been missed')
         for r in rows:
             m = out.setdefault(r['decree'], {'patient_id': r['patient_id'], 'card': [], 'sig': []})
@@ -538,39 +612,66 @@ def scan_cards(smc, a, ctx):
     for m in out.values(): m['card'] = ','.join(sorted(set(m['card']))); m['sig'] = '|'.join(sorted(m['sig']))
     return out
 
+def credentials(site):
+    """NEW site: receipts / dashboard / _3 accounts.  OLD site: ONLY SMC_OLD_USERNAME / SMC_OLD_PASSWORD (never the new account)."""
+    if site == 'old':
+        u, p = os.environ.get('SMC_OLD_USERNAME'), os.environ.get('SMC_OLD_PASSWORD')
+        return (u, p) if u and p else None
+    pairs = [('SMC_RECEIPTS_USERNAME', 'SMC_RECEIPTS_PASSWORD'), ('SMC_DASHBOARD_USERNAME', 'SMC_DASHBOARD_PASSWORD'), ('SMC_USERNAME_3', 'SMC_PASSWORD_3')]
+    return next(((os.environ[u], os.environ[p]) for u, p in pairs if os.environ.get(u) and os.environ.get(p)), None)
+
+def site_settings(site):
+    if site == 'old':
+        base = os.environ.get('SMC_OLD_BASE_URL') or os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT)
+        return base, os.environ.get('SMC_OLD_HOSPITAL_ID') or os.environ.get('SMC_HOSPITAL_ID', '102233'), os.environ.get('SMC_OLD_HOSPITAL_TYPES') or os.environ.get('SMC_HOSPITAL_TYPES', '1')
+    return os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT), os.environ.get('SMC_HOSPITAL_ID', '102233'), os.environ.get('SMC_HOSPITAL_TYPES', '1')
+
 def run(a, smc=None, store=None, reg=None):
     t0 = time.time(); ctx = Ctx()
     ctx.today = cairo_today(); ctx.run_id = int(time.time()); ctx.tol = a.tol; ctx.late_days = a.late_days
     ctx.write = not (a.dry_run or a.plan_only); ctx.plan_only = a.plan_only
+    ctx.site = a.site; ctx.reconcile = a.reconcile; ctx.backfill_days = a.backfill_days
     ctx.count, ctx.actions, ctx.errors, ctx.by_month, ctx.new_dates = {}, [], [], {}, []
+    ctx.dash, ctx.aud, ctx.card_info, ctx.rstat = {}, [], {}, {}
     ctx.n_new = ctx.n_changed = ctx.n_removed = ctx.n_source = ctx.late = 0
     ctx.v_new = ctx.v_changed = ctx.v_removed = ctx.late_value = ctx.no_date_value = 0.0; ctx.no_date = 0
     ctx.log = lambda s: print(s, flush=True)
+    if a.date_from is None: a.date_from = dt.date.fromisoformat(DATE_FROM_DEFAULT[a.site])
     if a.date_to is None: a.date_to = ctx.today + dt.timedelta(days=1)
     if isinstance(a.cards, str): a.cards = [c.strip() for c in a.cards.split(',') if c.strip()]
+    if a.reconcile:
+        a.cards = list(dict.fromkeys(list(a.cards) + ALL_CARDS)); a.deep = True       # every tab, every decree
+    ctx.log(f'=== site: {a.site} | cards {",".join(a.cards)} | from {a.date_from} to {a.date_to}{" | RECONCILE" if a.reconcile else ""}')
 
     store = store or (L.MemoryStore(a.state_dir) if a.store == 'local' else L.SupabaseStore())
-    reg = reg or (LocalRegistry(a.state_dir) if a.store == 'local' else SupabaseRegistry(store))
+    reg = reg or (LocalRegistry(a.state_dir, a.site) if a.store == 'local' else SupabaseRegistry(store, a.site))
+    if ctx.write and hasattr(reg, 'preflight'): reg.preflight()
+    ctx.fatal = None
     if smc is None:
-        pairs = [('SMC_RECEIPTS_USERNAME', 'SMC_RECEIPTS_PASSWORD'), ('SMC_DASHBOARD_USERNAME', 'SMC_DASHBOARD_PASSWORD'), ('SMC_USERNAME_3', 'SMC_PASSWORD_3')]
-        cred = next(((os.environ[u], os.environ[p]) for u, p in pairs if os.environ.get(u) and os.environ.get(p)), None)
-        if not cred: sys.exit('No SMC credentials in the environment (SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD).')
-        smc = SMC(os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT), cred[0], cred[1], os.environ.get('SMC_HOSPITAL_ID', '102233'),
-                  os.environ.get('SMC_HOSPITAL_TYPES', '1'), sleep=a.sleep)
-        if not smc.login_retry(): sys.exit('SMC login failed.')
+        cred = credentials(a.site)
+        if not cred:
+            ctx.fatal = ('No SMC credentials for the OLD site: add the repository secrets SMC_OLD_USERNAME and SMC_OLD_PASSWORD.' if a.site == 'old'
+                         else 'No SMC credentials for the NEW site (SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD).')
+        else:
+            base, hid, htype = site_settings(a.site)
+            smc = SMC(base, cred[0], cred[1], hid, htype, sleep=a.sleep)
+            if not smc.login_retry(): ctx.fatal = f'SMC login failed for the {a.site} site ({base}) - check the account / password / address.'
+    if ctx.fatal:
+        ctx.log('FATAL: ' + ctx.fatal)
+        class _Dead: requests_made = 0
+        return finish(a, ctx, store, reg, smc or _Dead(), t0, 0, [], 'failed', ctx.fatal)
 
-    todo = []
+    todo, skipped_ds, status, err = [], [], 'ok', None
     try:
         cards = scan_cards(smc, a, ctx)
         decrees = list(cards)[:a.limit_decrees] if a.limit_decrees else list(cards)
         ds = reg.decree_states(decrees) if decrees else {}
         horizon = (ctx.today - dt.timedelta(days=a.deep_days)).isoformat()
-        todo, skipped = [], 0
         for d in decrees:
             s = ds.get(d)
-            if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped += 1; continue
+            if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped_ds.append(d); continue
             todo.append((d, cards[d]))
-        ctx.log(f'{len(decrees)} decrees on the cards: {skipped} unchanged since the last look (skipped), {len(todo)} to check')
+        ctx.log(f'{len(decrees)} decrees on the cards: {len(skipped_ds)} unchanged since the last look (skipped), {len(todo)} to check')
         for c in chunks(todo, a.chunk):
             process_chunk(ctx, smc, store, reg, c)
             ctx.log(f'   … {sum(ctx.count.values()):,} receipts looked at so far | ' + ', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())))
@@ -582,15 +683,38 @@ def run(a, smc=None, store=None, reg=None):
                 ctx.log(f'following {len(dd)} decrees whose receipts left the cards (status sweep, max {a.max_departed} receipts)')
                 for c in chunks(list(dd.items()), a.chunk): process_chunk(ctx, smc, store, reg, c)
     except FetchFailed as e:
-        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': f'RUN STOPPED: {e}'})
+        status, err = 'failed', f'RUN STOPPED: {e}'
+        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
         ctx.log(f'RUN STOPPED SAFELY: {e}\nEverything finished so far is saved; the next run continues.')
-    return finish(a, ctx, store, reg, smc, t0, len(todo))
+    except Exception as e:                                               # database / parsing problem: still leave a 'failed' row for the monitor
+        import traceback; traceback.print_exc()
+        status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
+        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
+    if status == 'ok' and ctx.errors: status = 'partial'
+    return finish(a, ctx, store, reg, smc, t0, len(todo), skipped_ds, status, err)
 
-def finish(a, ctx, store, reg, smc, t0, n_decrees):
+def verify(ctx, store, reg, skipped_ds):
+    """dashboard figures vs the ledger AFTER the writes.  Decrees skipped as 'unchanged' are checked against the totals the registry saw last time."""
+    dash = dict(ctx.dash)
+    if skipped_ds:
+        for r in reg.receipts_of_decrees(skipped_ds):
+            if not r.get('removed_at') and r.get('receipt_value') is not None and r['receipt_id'] not in dash:
+                dash[r['receipt_id']] = {'card': r.get('card') or '?', 'decree': r['decree_number'], 'total': float(r['receipt_value'])}
+    cards, verified, diff = audit.verify_cards(dash, ledger_view(store, list(dash)))
+    cards['_dash'] = ctx.card_info                                      # figures printed by the dashboard itself (rows, footer total, invoices, cost)
+    return cards, verified, diff
+
+def record_run(store, entry, aud):
+    if store.name == 'local':
+        store.write_log(entry); store.write_actions([{**x, 'run_id': entry['run_id'], 'site': entry['site']} for x in aud])
+    else:
+        audit.record(audit.Client(), entry, aud)
+
+def finish(a, ctx, store, reg, smc, t0, n_decrees, skipped_ds, status, err):
     mode = 'plan' if ctx.plan_only else ('dry-run' if a.dry_run else 'receipts')
     c = ctx.count
     ctx.log('\n' + '=' * 70)
-    ctx.log(f"receipts: " + (', '.join(f'{k} {v}' for k, v in sorted(c.items())) or 'none') + f" | decrees read: {n_decrees} | SMC requests: {smc.requests_made}")
+    ctx.log(f"[{a.site}] receipts: " + (', '.join(f'{k} {v}' for k, v in sorted(c.items())) or 'none') + f" | decrees read: {n_decrees} | SMC requests: {smc.requests_made}")
     if not ctx.plan_only:
         ctx.log(f"ledger lines: NEW {ctx.n_new:,} ({ctx.v_new:,.0f}) | CHANGED {ctx.n_changed:,} ({ctx.v_changed:,.0f}) | REMOVED {ctx.n_removed:,} ({ctx.v_removed:,.0f}) | "
                 f"late new (> {ctx.late_days} d old) {ctx.late:,} ({ctx.late_value:,.0f})")
@@ -598,34 +722,48 @@ def finish(a, ctx, store, reg, smc, t0, n_decrees):
     for e in ctx.errors[:15]: ctx.log(f"   ERROR {e['decree_number']} {e['receipt_id']}: {e['why']}")
     if len(ctx.errors) > 15: ctx.log(f'   … and {len(ctx.errors) - 15} more')
     if a.report and ctx.actions: pd.DataFrame(ctx.actions).to_csv(a.report, index=False, encoding='utf-8-sig'); ctx.log(f'report written: {a.report}')
+    cards = verified = diff = None
+    if ctx.write and status != 'failed':
+        try:
+            cards, verified, diff = verify(ctx, store, reg, skipped_ds)
+            ctx.log(f"VERIFY [{a.site}]: dashboard vs ledger -> {'MATCH' if verified else 'MISMATCH'} (Σ|diff| {diff:,.2f}) " +
+                    ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
+        except Exception as e:
+            ctx.log(f'WARNING: verification could not run ({str(e)[:150]})'); cards = verified = diff = None
     summ = os.environ.get('GITHUB_STEP_SUMMARY')
     if summ:
         with open(summ, 'a', encoding='utf-8') as fh:
-            fh.write(f"### SF receipts sync — {mode}\n| receipts | n |\n|---|---:|\n" + ''.join(f'| {k} | {v} |\n' for k, v in sorted(c.items())) +
+            fh.write(f"### SF receipts sync — {a.site.upper()} site — {mode} — {status}\n| receipts | n |\n|---|---:|\n" + ''.join(f'| {k} | {v} |\n' for k, v in sorted(c.items())) +
                      f"\n| ledger lines | n | value |\n|---|---:|---:|\n| new | {ctx.n_new:,} | {ctx.v_new:,.0f} |\n| changed | {ctx.n_changed:,} | {ctx.v_changed:,.0f} |\n"
-                     f"| removed | {ctx.n_removed:,} | {ctx.v_removed:,.0f} |\n\nerrors: {len(ctx.errors)}\n")
-    if ctx.write and (ctx.n_new or ctx.n_changed or ctx.n_removed or c):
-        entry = {'run_id': ctx.run_id, 'run_at': dt.datetime.now(dt.timezone.utc).isoformat(), 'mode': 'receipts', 'source': 'SMC dashboard: ' + ','.join(a.cards),
-                 'lines_in_source': ctx.n_source, 'lines_new': ctx.n_new, 'lines_changed': ctx.n_changed, 'lines_removed': ctx.n_removed,
-                 'value_new': round(ctx.v_new, 2), 'value_changed': round(ctx.v_changed, 2), 'value_removed': round(ctx.v_removed, 2),
-                 'late_lines': ctx.late, 'late_value': round(ctx.late_value, 2), 'late_days': ctx.late_days,
-                 'min_new_date': min(ctx.new_dates) if ctx.new_dates else None, 'max_new_date': max(ctx.new_dates) if ctx.new_dates else None,
-                 'by_month': ctx.by_month,
-                 'note': (a.note + ' | ' if a.note else '') + 'receipts: ' + ', '.join(f'{k} {v}' for k, v in sorted(c.items())) + (f' | errors {len(ctx.errors)}' if ctx.errors else '')}
-        store.write_log(entry)
-        if ctx.n_new or ctx.n_changed or ctx.n_removed:
-            try: store.refresh_daily()
-            except Exception as e: ctx.log(f'WARNING: refresh_sf_service_daily failed ({str(e)[:120]}); run  select refresh_sf_service_daily();  in the SQL editor')
-        update_meta(store, {'built_at': dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'mode': 'receipts',
-                            'last_run': {k: entry[k] for k in ('run_id', 'lines_new', 'lines_changed', 'lines_removed', 'value_new')}})
-        store.commit()
-    ctx.log(f'done in {time.time() - t0:.0f}s (run_id {ctx.run_id})')
+                     f"| removed | {ctx.n_removed:,} | {ctx.v_removed:,.0f} |\n\nerrors: {len(ctx.errors)} | verified: {verified} (Σ diff {diff})\n")
+    if ctx.write:
+        entry = audit.summarize(ctx.aud, site=a.site, run_id=ctx.run_id, mode='receipts', lines_in_source=ctx.n_source, cards=cards, verified=verified, verify_diff=diff,
+                                reconcile=a.reconcile, duration_s=time.time() - t0, status=status, error=err, late_days=ctx.late_days,
+                                source=f'SMC dashboard ({a.site}): ' + ','.join(a.cards),
+                                note=(a.note + ' | ' if a.note else '') + 'receipts: ' + ', '.join(f'{k} {v}' for k, v in sorted(c.items())) + (f' | errors {len(ctx.errors)}' if ctx.errors else ''))
+        entry.update(late_lines=ctx.late, late_value=round(ctx.late_value, 2), by_month=ctx.by_month,
+                     min_new_date=min(ctx.new_dates) if ctx.new_dates else None, max_new_date=max(ctx.new_dates) if ctx.new_dates else None)
+        try:
+            record_run(store, entry, ctx.aud)                              # ALWAYS: a quiet day is also a recorded day (the health check needs the row)
+            if ctx.n_new or ctx.n_changed or ctx.n_removed:
+                try: store.refresh_daily()
+                except Exception as e: ctx.log(f'WARNING: refresh_sf_service_daily failed ({str(e)[:120]}); run  select refresh_sf_service_daily();  in the SQL editor')
+            lr = {k: entry[k] for k in ('run_id', 'lines_new', 'lines_changed', 'lines_removed', 'value_new')}
+            update_meta(store, {'built_at': dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'mode': 'receipts', 'last_run': lr, f'last_run_{a.site}': {**lr, 'status': status, 'verified': verified}})
+            store.commit()
+        except Exception as e:
+            ctx.log(f'ERROR: could not write the run log / actions ({str(e)[:200]})'); status = 'failed'
+    ctx.log(f'done in {time.time() - t0:.0f}s (run_id {ctx.run_id}, status {status})')
+    if status == 'failed': return 1
     return 3 if (ctx.errors and not a.allow_errors) else 0
 
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description='Dashboard-driven daily feed of the State-fund line ledger.')
+    ap = argparse.ArgumentParser(description='Dashboard-driven daily feed of the State-fund line ledger (NEW and OLD SMC site).')
+    ap.add_argument('--site', choices=['new', 'old'], default='new', help='which SMC dashboard to read (old uses SMC_OLD_USERNAME / SMC_OLD_PASSWORD)')
+    ap.add_argument('--reconcile', action='store_true', help='follow EVERY dashboard tab, re-check every decree, and add receipts missing from the loaded data (action "backfill")')
+    ap.add_argument('--backfill-days', type=int, default=14, help='with --reconcile: a NEW receipt registered earlier than this many days ago is logged as "backfill" (absent from the loaded data)')
     ap.add_argument('--cards', default='P,R01', help='dashboard card flags to follow (P pending, R01 returned, A02/A0 under review ...)')
-    ap.add_argument('--date-from', default='2026-01-15', type=lambda s: dt.date.fromisoformat(s))
+    ap.add_argument('--date-from', default=None, type=lambda s: dt.date.fromisoformat(s), help='default: 2026-01-15 for the new site, 2020-01-01 for the old one')
     ap.add_argument('--date-to', default=None, type=lambda s: dt.date.fromisoformat(s), help='default: tomorrow')
     ap.add_argument('--store', choices=['supabase', 'local'], default='supabase')
     ap.add_argument('--state-dir', default='sf_state')
