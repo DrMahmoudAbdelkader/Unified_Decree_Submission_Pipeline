@@ -23,6 +23,11 @@ The rule for every receipt (registry table audit_sf_receipts)
     marked removed before, back in the list ................ REAPPEARED -> read again
 Because the state is kept in the database, a run that stops half way simply continues on the next run (nothing to resume by hand).
 
+Parallel sessions (--phase): plan (ONE session: reads the cards + receipt lists, compares with the database, finds the decrees that really need a look)
+  -> work x N (parallel sessions, each logs in with the same account and investigates ITS batch only)  -> finalize (verify dashboard == ledger, ONE log row).
+  A receipt whose number, decree AND value already match the database is never opened again; a decree whose card row did not change is not even listed again.
+  --phase all (default) does all three in one process.
+
 Two SMC sites (v5):  --site new (default) reads the current dashboard, --site old reads the older dashboard with its OWN account.
   new : SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD (or SMC_DASHBOARD_*, or SMC_USERNAME_3 / SMC_PASSWORD_3),  SMC_BASE_URL
   old : SMC_OLD_USERNAME / SMC_OLD_PASSWORD  (never falls back to the new account),  SMC_OLD_BASE_URL (if the old site has another address),
@@ -46,7 +51,7 @@ Examples
   python sf_receipt_sync.py --site old                       # the older dashboard (own credentials)
   python sf_receipt_sync.py --site new --reconcile           # every tab vs the ledger; adds receipts missing from the loaded data
 """
-import argparse, datetime as dt, hashlib, json, os, re, sys, time
+import argparse, datetime as dt, glob, hashlib, json, math, os, random, re, sys, time
 from urllib.parse import quote
 
 import pandas as pd
@@ -231,7 +236,7 @@ class SMC:
                 if self.login(): return True
             except requests.RequestException as e:
                 print(f'  login attempt {i} failed: {e}', flush=True)
-            time.sleep(min(30, 5 * i))
+            if i < attempts: time.sleep(random.uniform(10, 20))       # a refused login is retried after 10-20 s
         return False
 
     def request(self, method, path, **kw):
@@ -505,21 +510,21 @@ def apply_lines(store, df, read_rids, removed_rids, ctx, cardmap):
         if mark: store.mark_removed(mark, ctx.today.isoformat())
     return per
 
-def process_chunk(ctx, smc, store, reg, chunk):
-    """chunk: [(decree, meta)] -> reads the receipt lists, decides, reads items where needed, writes ledger + registry + audit actions."""
-    today = ctx.today.isoformat(); lists = {}; err0 = len(ctx.errors)
+def decide_chunk(ctx, smc, store, reg, chunk):
+    """Read the receipt lists of the chunk's decrees and decide, per receipt, what has to happen (NEW / EDITED / SAME ...).
+    Reads NO receipt page and writes NOTHING. -> (lists, regrows, ledger, plan, todo)"""
+    lists = {}
     for decree, meta in chunk:
         try: lst = smc.receipts_list(decree)
         except FetchFailed: raise
         if lst is None: ctx.errors.append({'receipt_id': '', 'decree_number': decree, 'why': 'receipt list not readable'}); continue
         lists[decree] = lst
-    if not lists: return
+    if not lists: return {}, {}, {}, [], []
     metas = dict(chunk)
     regrows = {r['receipt_id']: r for r in reg.receipts_of_decrees(list(lists))}
     rids_seen = {r['receipt_id'] for lst in lists.values() for r in lst}
     unknown = [rid for rid in rids_seen if rid not in regrows]
     ledger = stored_lines(store, rids_seen if ctx.reconcile else unknown)       # --reconcile checks the ledger for EVERY listed receipt
-    recent_from = (ctx.today - dt.timedelta(days=ctx.backfill_days)).isoformat()
     todo, plan = [], []
     for decree, lst in lists.items():
         meta = dict(metas[decree])
@@ -542,6 +547,14 @@ def process_chunk(ctx, smc, store, reg, chunk):
     for decree, meta, rec, action, old in plan:
         ctx.actions.append({'site': ctx.site, 'receipt_id': rec['receipt_id'], 'decree_number': decree, 'action': action, 'old_value': old, 'new_value': rec.get('value'),
                             'status': rec.get('status'), 'card': meta.get('card')})
+    return lists, regrows, ledger, plan, todo
+
+def process_chunk(ctx, smc, store, reg, chunk):
+    """chunk: [(decree, meta)] -> decides, reads items ONLY where needed, writes ledger + registry + audit actions."""
+    today = ctx.today.isoformat(); err0 = len(ctx.errors)
+    lists, regrows, ledger, plan, todo = decide_chunk(ctx, smc, store, reg, chunk)
+    if not lists: return
+    recent_from = (ctx.today - dt.timedelta(days=ctx.backfill_days)).isoformat()
     if ctx.plan_only: return
     df, info = investigate(smc, todo, ctx)
     read_rids = list(info)
@@ -590,6 +603,18 @@ def process_chunk(ctx, smc, store, reg, chunk):
     reg.upsert_decrees([{'decree_number': d, 'sig': m.get('sig'), 'receipts_n': len(lists[d]), 'checked_at': today, 'source_site': ctx.site}
                         for d, m in chunk if d in lists and m.get('sig') and d not in bad])
     reg.commit(); store.commit()
+    flush_actions(ctx, store)
+
+def flush_actions(ctx, store):
+    """audit rows are saved after every chunk (not at the end), so a worker that dies half way still leaves its trail"""
+    new = ctx.aud[ctx.aud_flushed:]
+    if not new or not ctx.write: return
+    rows = [{**x, 'run_id': ctx.run_id, 'site': ctx.site} for x in new]
+    if store.name == 'local': store.write_actions(rows); store.commit()
+    else:
+        cli = audit.Client()
+        for i in range(0, len(rows), 500): cli.post('audit_sf_ingest_actions', rows[i:i + 500])
+    ctx.aud_flushed = len(ctx.aud)
 
 def ev(ctx, rid, decree, pid, event, old, new, old_s, new_s, n, note):
     return {'run_id': ctx.run_id, 'receipt_id': rid, 'decree_number': decree, 'patient_id': pid, 'event': event, 'old_value': old, 'new_value': new,
@@ -626,62 +651,193 @@ def site_settings(site):
         return base, os.environ.get('SMC_OLD_HOSPITAL_ID') or os.environ.get('SMC_HOSPITAL_ID', '102233'), os.environ.get('SMC_OLD_HOSPITAL_TYPES') or os.environ.get('SMC_HOSPITAL_TYPES', '1')
     return os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT), os.environ.get('SMC_HOSPITAL_ID', '102233'), os.environ.get('SMC_HOSPITAL_TYPES', '1')
 
-def run(a, smc=None, store=None, reg=None):
-    t0 = time.time(); ctx = Ctx()
-    ctx.today = cairo_today(); ctx.run_id = int(time.time()); ctx.tol = a.tol; ctx.late_days = a.late_days
+def new_ctx(a, run_id=None):
+    ctx = Ctx()
+    ctx.today = cairo_today(); ctx.run_id = run_id or int(time.time()); ctx.tol = a.tol; ctx.late_days = a.late_days
     ctx.write = not (a.dry_run or a.plan_only); ctx.plan_only = a.plan_only
     ctx.site = a.site; ctx.reconcile = a.reconcile; ctx.backfill_days = a.backfill_days
     ctx.count, ctx.actions, ctx.errors, ctx.by_month, ctx.new_dates = {}, [], [], {}, []
-    ctx.dash, ctx.aud, ctx.card_info, ctx.rstat = {}, [], {}, {}
+    ctx.dash, ctx.aud, ctx.card_info, ctx.rstat, ctx.aud_flushed = {}, [], {}, {}, 0
     ctx.n_new = ctx.n_changed = ctx.n_removed = ctx.n_source = ctx.late = 0
     ctx.v_new = ctx.v_changed = ctx.v_removed = ctx.late_value = ctx.no_date_value = 0.0; ctx.no_date = 0
     ctx.log = lambda s: print(s, flush=True)
+    ctx.fatal = None; ctx.cards_used = []
+    return ctx
+
+def connect(a, ctx):
+    """log in to this site's dashboard. A login that is refused is retried after 10-20 s (see SMC.login_retry). -> SMC or None (ctx.fatal says why)"""
+    cred = credentials(a.site)
+    if not cred:
+        ctx.fatal = ('No SMC credentials for the OLD site: add the repository secrets SMC_OLD_USERNAME and SMC_OLD_PASSWORD.' if a.site == 'old'
+                     else 'No SMC credentials for the NEW site (SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD).')
+        return None
+    base, hid, htype = site_settings(a.site)
+    smc = SMC(base, cred[0], cred[1], hid, htype, sleep=a.sleep)
+    if a.stagger: time.sleep(random.uniform(0, a.stagger))             # parallel sessions do not all knock on the door in the same second
+    if not smc.login_retry(a.login_attempts): ctx.fatal = f'SMC login failed for the {a.site} site ({base}) after {a.login_attempts} attempts - check the account / password / address.'
+    return smc
+
+def select_decrees(a, ctx, smc, reg):
+    """cards -> decrees; a decree whose card row is unchanged since its last look (and looked at < deep-days ago) is skipped without a single extra request."""
+    cards = scan_cards(smc, a, ctx)
+    decrees = list(cards)[:a.limit_decrees] if a.limit_decrees else list(cards)
+    ds = reg.decree_states(decrees) if decrees else {}
+    horizon = (ctx.today - dt.timedelta(days=a.deep_days)).isoformat()
+    todo, skipped = [], []
+    for d in decrees:
+        s = ds.get(d)
+        if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped.append(d); continue
+        todo.append((d, cards[d]))
+    ctx.log(f'{len(decrees)} decrees on the cards: {len(skipped)} unchanged since the last look (skipped), {len(todo)} to check')
+    return decrees, todo, skipped
+
+def departed_decrees(a, ctx, reg, decrees):
+    if a.no_departed: return []
+    dep = reg.open_receipts(decrees, set(a.final_statuses), a.max_departed)
+    dd = {}
+    for r in dep: dd.setdefault(r['decree_number'], {'patient_id': r.get('patient_id'), 'card': None, 'sig': None})
+    if dd: ctx.log(f'following {len(dd)} decrees whose receipts left the cards (status sweep, max {a.max_departed} receipts)')
+    return list(dd.items())
+
+def emit_outputs(prefix, **kv):
+    """GitHub Actions step outputs, prefixed with the site so the two sites never overwrite each other"""
+    txt = ''.join(f'{prefix}_{k}={v}\n' for k, v in kv.items())
+    print(txt, end='', flush=True)
+    out = os.environ.get('GITHUB_OUTPUT')
+    if out:
+        with open(out, 'a', encoding='utf-8') as fh: fh.write(txt)
+
+def make_batches(work, per_batch, max_batches):
+    """work = [(decree, meta, receipts_to_read)].  All receipts of one decree stay in ONE batch; batches are filled evenly (largest decree first,
+    each to the least-loaded batch) because the run ends when the slowest worker ends. Batch count = ceil(load / per_batch), capped at max_batches."""
+    if not work: return []
+    w = lambda r: r + 0.2                                                   # a decree with nothing to read still costs its receipt-list request
+    n = min(max_batches, max(1, math.ceil(sum(w(r) for _, _, r in work) / max(1, per_batch))), len(work))
+    batches, load = [[] for _ in range(n)], [0.0] * n
+    for d, m, r in sorted(work, key=lambda x: (-x[2], x[0])):
+        i = min(range(n), key=load.__getitem__); batches[i].append([d, m]); load[i] += w(r)
+    return [b for b in batches if b]
+
+def run_plan(a, ctx, smc, store, reg, t0):
+    """PHASE 1 (one session): which decrees have anything to do?  Receipts whose number AND value already match the database are never read again.
+    Writes plan_<site>.json (batches for the parallel workers + the dashboard figures for the final verification)."""
+    status, err, work, skipped, clean_n = 'ok', None, [], [], 0
+    def decide_all(items, remember):
+        nonlocal clean_n
+        for c in chunks(items, a.chunk):
+            err0 = len(ctx.errors)
+            lists, _, _, plan, _ = decide_chunk(ctx, smc, store, reg, c)
+            bad = {e['decree_number'] for e in ctx.errors[err0:]}
+            reads, nonsame = {}, set()
+            for decree, meta, rec, action, old in plan:
+                if action != 'SAME': nonsame.add(decree)
+                if action in NEEDS_READ: reads[decree] = reads.get(decree, 0) + 1
+            clean = []
+            for d, m in c:
+                if d not in lists or d in bad: continue
+                if d in nonsame: work.append((d, m, reads.get(d, 0)))
+                elif m.get('sig'): clean.append({'decree_number': d, 'sig': m['sig'], 'receipts_n': len(lists[d]), 'checked_at': ctx.today.isoformat(), 'source_site': ctx.site})
+            clean_n += len(clean)
+            if remember and clean and ctx.write: reg.upsert_decrees(clean); reg.commit()      # fully matching decrees are remembered: tomorrow they cost nothing
+            ctx.log(f'   … {sum(ctx.count.values()):,} receipts compared | ' + ', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())) + f' | decrees with work: {len(work)}')
+    try:
+        decrees, todo, skipped = select_decrees(a, ctx, smc, reg)
+        decide_all(todo, True)
+        decide_all(departed_decrees(a, ctx, reg, decrees), False)
+    except FetchFailed as e:
+        status, err = 'failed', f'RUN STOPPED (planning): {e}'
+        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err}); ctx.log(err)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
+        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
+    if status == 'ok' and ctx.errors: status = 'partial'
+    batches = make_batches(work, a.per_batch, a.max_batches)
+    doc = {'site': a.site, 'run_id': ctx.run_id, 'status': status, 'error': err, 't_start': t0, 'cards': list(a.cards), 'reconcile': bool(a.reconcile),
+           'batches': batches, 'dash': ctx.dash, 'card_info': ctx.card_info, 'skipped': skipped, 'count': ctx.count, 'errors': ctx.errors[:50],
+           'decrees_with_work': len(work), 'decrees_all_matching': clean_n}
+    path = a.plan_out or f'plan_{a.site}.json'
+    with open(path, 'w', encoding='utf-8') as fh: json.dump(doc, fh, ensure_ascii=False)
+    emit_outputs(a.site, count=len(batches), matrix=json.dumps([{'idx': i, 'name': f'batch-{i + 1}'} for i in range(len(batches))]), plan='true')
+    ctx.log('\n' + '=' * 70)
+    ctx.log(f"[{a.site}] PLAN: " + (', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())) or 'no receipts') +
+            f" | {len(skipped)} decrees skipped unchanged | {clean_n} decrees fully matching the database | {len(work)} decrees to investigate in {len(batches)} parallel session(s) | status {status}")
+    for i, b in enumerate(batches): ctx.log(f'   batch-{i + 1}: {len(b)} decrees')
+    if a.report and ctx.actions: pd.DataFrame(ctx.actions).to_csv(a.report, index=False, encoding='utf-8-sig'); ctx.log(f'report written: {a.report}')
+    return 0
+
+def run_work(a, ctx, plan, smc, store, reg, t0):
+    """PHASE 2 (one of several parallel sessions): investigate this batch's decrees. Receipts that match the database are still not read."""
+    batch = plan['batches'][a.batch] if a.batch < len(plan['batches']) else []
+    todo = [(d, m) for d, m in batch]
+    ctx.log(f'worker {a.batch + 1}: {len(todo)} decrees to investigate')
+    status, err = 'ok', None
+    try:
+        for c in chunks(todo, a.chunk):
+            process_chunk(ctx, smc, store, reg, c)
+            ctx.log(f'   … {sum(ctx.count.values()):,} receipts looked at so far | ' + ', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())))
+    except FetchFailed as e:
+        status, err = 'failed', f'RUN STOPPED: {e}'
+        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err}); ctx.log(f'{err}\nEverything finished so far is saved; the next run continues.')
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
+        ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
+    if status == 'ok' and ctx.errors: status = 'partial'
+    return write_result(a, ctx, smc, t0, len(todo), status, err)
+
+def write_result(a, ctx, smc, t0, n_decrees, status, err):
+    res = {'site': ctx.site, 'batch': a.batch, 'status': status, 'error': err, 'decrees': n_decrees, 'count': ctx.count, 'requests': smc.requests_made,
+           'n_new': ctx.n_new, 'n_changed': ctx.n_changed, 'n_removed': ctx.n_removed, 'n_source': ctx.n_source,
+           'v_new': ctx.v_new, 'v_changed': ctx.v_changed, 'v_removed': ctx.v_removed, 'late': ctx.late, 'late_value': ctx.late_value,
+           'no_date': ctx.no_date, 'no_date_value': ctx.no_date_value, 'by_month': ctx.by_month,
+           'min_new_date': min(ctx.new_dates) if ctx.new_dates else None, 'max_new_date': max(ctx.new_dates) if ctx.new_dates else None,
+           'errors': ctx.errors[:50], 'seconds': round(time.time() - t0, 1)}
+    path = a.result or f'result_{ctx.site}_{a.batch}.json'
+    with open(path, 'w', encoding='utf-8') as fh: json.dump(res, fh, ensure_ascii=False)
+    ctx.log('\n' + '=' * 70)
+    ctx.log(f"[{ctx.site}] worker {a.batch + 1}: " + (', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())) or 'nothing') + f" | decrees {n_decrees} | SMC requests {smc.requests_made}")
+    ctx.log(f"ledger lines: NEW {ctx.n_new:,} ({ctx.v_new:,.0f}) | CHANGED {ctx.n_changed:,} ({ctx.v_changed:,.0f}) | REMOVED {ctx.n_removed:,} ({ctx.v_removed:,.0f})")
+    for e in ctx.errors[:15]: ctx.log(f"   ERROR {e['decree_number']} {e['receipt_id']}: {e['why']}")
+    ctx.log(f'done in {time.time() - t0:.0f}s (status {status}, result {path})')
+    return 1 if status == 'failed' else 0
+
+def run(a, smc=None, store=None, reg=None):
+    t0 = time.time()
+    if a.phase == 'finalize': return run_finalize(a, store, reg, t0)
+    ctx = new_ctx(a)
     if a.date_from is None: a.date_from = dt.date.fromisoformat(DATE_FROM_DEFAULT[a.site])
     if a.date_to is None: a.date_to = ctx.today + dt.timedelta(days=1)
     if isinstance(a.cards, str): a.cards = [c.strip() for c in a.cards.split(',') if c.strip()]
     if a.reconcile:
         a.cards = list(dict.fromkeys(list(a.cards) + ALL_CARDS)); a.deep = True       # every tab, every decree
-    ctx.log(f'=== site: {a.site} | cards {",".join(a.cards)} | from {a.date_from} to {a.date_to}{" | RECONCILE" if a.reconcile else ""}')
+    ctx.cards_used = list(a.cards)
+    ctx.log(f'=== site: {a.site} | phase {a.phase} | cards {",".join(a.cards)} | from {a.date_from} to {a.date_to}{" | RECONCILE" if a.reconcile else ""}')
 
     store = store or (L.MemoryStore(a.state_dir) if a.store == 'local' else L.SupabaseStore())
     reg = reg or (LocalRegistry(a.state_dir, a.site) if a.store == 'local' else SupabaseRegistry(store, a.site))
     if ctx.write and hasattr(reg, 'preflight'): reg.preflight()
-    ctx.fatal = None
-    if smc is None:
-        cred = credentials(a.site)
-        if not cred:
-            ctx.fatal = ('No SMC credentials for the OLD site: add the repository secrets SMC_OLD_USERNAME and SMC_OLD_PASSWORD.' if a.site == 'old'
-                         else 'No SMC credentials for the NEW site (SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD).')
-        else:
-            base, hid, htype = site_settings(a.site)
-            smc = SMC(base, cred[0], cred[1], hid, htype, sleep=a.sleep)
-            if not smc.login_retry(): ctx.fatal = f'SMC login failed for the {a.site} site ({base}) - check the account / password / address.'
+    plan = None
+    if a.phase == 'work':
+        with open(a.plan, encoding='utf-8') as fh: plan = json.load(fh)
+        ctx.run_id = plan['run_id']
+    if smc is None: smc = connect(a, ctx)
     if ctx.fatal:
         ctx.log('FATAL: ' + ctx.fatal)
         class _Dead: requests_made = 0
-        return finish(a, ctx, store, reg, smc or _Dead(), t0, 0, [], 'failed', ctx.fatal)
+        if a.phase == 'work': return write_result(a, ctx, _Dead(), t0, 0, 'failed', ctx.fatal)
+        if a.phase == 'plan': emit_outputs(a.site, count=0, matrix='[]', plan='false')
+        return finish(a, ctx, store, reg, _Dead(), t0, 0, [], 'failed', ctx.fatal)
+    if a.phase == 'plan': return run_plan(a, ctx, smc, store, reg, t0)
+    if a.phase == 'work': return run_work(a, ctx, plan, smc, store, reg, t0)
 
     todo, skipped_ds, status, err = [], [], 'ok', None
     try:
-        cards = scan_cards(smc, a, ctx)
-        decrees = list(cards)[:a.limit_decrees] if a.limit_decrees else list(cards)
-        ds = reg.decree_states(decrees) if decrees else {}
-        horizon = (ctx.today - dt.timedelta(days=a.deep_days)).isoformat()
-        for d in decrees:
-            s = ds.get(d)
-            if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped_ds.append(d); continue
-            todo.append((d, cards[d]))
-        ctx.log(f'{len(decrees)} decrees on the cards: {len(skipped_ds)} unchanged since the last look (skipped), {len(todo)} to check')
+        decrees, todo, skipped_ds = select_decrees(a, ctx, smc, reg)
         for c in chunks(todo, a.chunk):
             process_chunk(ctx, smc, store, reg, c)
             ctx.log(f'   … {sum(ctx.count.values()):,} receipts looked at so far | ' + ', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())))
-        if not a.no_departed:
-            dep = reg.open_receipts(decrees, set(a.final_statuses), a.max_departed)
-            dd = {}
-            for r in dep: dd.setdefault(r['decree_number'], {'patient_id': r.get('patient_id'), 'card': None, 'sig': None})
-            if dd:
-                ctx.log(f'following {len(dd)} decrees whose receipts left the cards (status sweep, max {a.max_departed} receipts)')
-                for c in chunks(list(dd.items()), a.chunk): process_chunk(ctx, smc, store, reg, c)
+        for c in chunks(departed_decrees(a, ctx, reg, decrees), a.chunk): process_chunk(ctx, smc, store, reg, c)
     except FetchFailed as e:
         status, err = 'failed', f'RUN STOPPED: {e}'
         ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
@@ -704,13 +860,51 @@ def verify(ctx, store, reg, skipped_ds):
     cards['_dash'] = ctx.card_info                                      # figures printed by the dashboard itself (rows, footer total, invoices, cost)
     return cards, verified, diff
 
-def record_run(store, entry, aud):
-    if store.name == 'local':
-        store.write_log(entry); store.write_actions([{**x, 'run_id': entry['run_id'], 'site': entry['site']} for x in aud])
-    else:
-        audit.record(audit.Client(), entry, aud)
+def record_run(store, entry):
+    if store.name == 'local': store.write_log(entry)
+    else: audit.Client().post('audit_sf_ingest_log', [entry])
+
+def load_actions(store, run_id, site):
+    """the per-receipt rows the parallel workers saved for this run"""
+    if store.name == 'local': return [x for x in store.actions if str(x.get('run_id')) == str(run_id) and x.get('site') == site]
+    out, off = [], 0
+    while True:
+        rows = store._req('GET', f'audit_sf_ingest_actions?select=*&run_id=eq.{run_id}&site=eq.{site}&order=id.asc&limit=1000&offset={off}').json(); out += rows
+        if len(rows) < 1000: return out
+        off += 1000
+
+def write_summary(ctx, title, status, verified, diff):
+    summ = os.environ.get('GITHUB_STEP_SUMMARY')
+    if not summ: return
+    c = ctx.count
+    with open(summ, 'a', encoding='utf-8') as fh:
+        fh.write(f"### {title} — {ctx.site.upper()} site — {status}\n| receipts | n |\n|---|---:|\n" + ''.join(f'| {k} | {v} |\n' for k, v in sorted(c.items())) +
+                 f"\n| ledger lines | n | value |\n|---|---:|---:|\n| new | {ctx.n_new:,} | {ctx.v_new:,.0f} |\n| changed | {ctx.n_changed:,} | {ctx.v_changed:,.0f} |\n"
+                 f"| removed | {ctx.n_removed:,} | {ctx.v_removed:,.0f} |\n\nerrors: {len(ctx.errors)} | dashboard = ledger: {verified} (Σ diff {diff})\n")
+
+def record_entry(a, ctx, store, aud, status, err, cards, verified, diff, t0):
+    """ONE audit_sf_ingest_log row for the site's run (always - a quiet day is also a recorded day), refresh of the daily table, banner meta."""
+    c = ctx.count
+    entry = audit.summarize(aud, site=ctx.site, run_id=ctx.run_id, mode='receipts', lines_in_source=ctx.n_source, cards=cards, verified=verified, verify_diff=diff,
+                            reconcile=ctx.reconcile, duration_s=time.time() - t0, status=status, error=err, late_days=ctx.late_days,
+                            source=f'SMC dashboard ({ctx.site}): ' + ','.join(ctx.cards_used),
+                            note=(a.note + ' | ' if a.note else '') + 'receipts: ' + ', '.join(f'{k} {v}' for k, v in sorted(c.items())) + (f' | errors {len(ctx.errors)}' if ctx.errors else ''))
+    entry.update(late_lines=ctx.late, late_value=round(ctx.late_value, 2), by_month=ctx.by_month,
+                 min_new_date=min(ctx.new_dates) if ctx.new_dates else None, max_new_date=max(ctx.new_dates) if ctx.new_dates else None)
+    try:
+        record_run(store, entry)
+        if ctx.n_new or ctx.n_changed or ctx.n_removed:
+            try: store.refresh_daily()
+            except Exception as e: ctx.log(f'WARNING: refresh_sf_service_daily failed ({str(e)[:120]}); run  select refresh_sf_service_daily();  in the SQL editor')
+        lr = {k: entry[k] for k in ('run_id', 'lines_new', 'lines_changed', 'lines_removed', 'value_new')}
+        update_meta(store, {'built_at': dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'mode': 'receipts', 'last_run': lr, f'last_run_{ctx.site}': {**lr, 'status': status, 'verified': verified}})
+        store.commit()
+    except Exception as e:
+        ctx.log(f'ERROR: could not write the run log ({str(e)[:200]})'); return 'failed'
+    return status
 
 def finish(a, ctx, store, reg, smc, t0, n_decrees, skipped_ds, status, err):
+    """single-process run (--phase all) and the 'could not even log in' case of the plan phase"""
     mode = 'plan' if ctx.plan_only else ('dry-run' if a.dry_run else 'receipts')
     c = ctx.count
     ctx.log('\n' + '=' * 70)
@@ -730,36 +924,72 @@ def finish(a, ctx, store, reg, smc, t0, n_decrees, skipped_ds, status, err):
                     ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
         except Exception as e:
             ctx.log(f'WARNING: verification could not run ({str(e)[:150]})'); cards = verified = diff = None
-    summ = os.environ.get('GITHUB_STEP_SUMMARY')
-    if summ:
-        with open(summ, 'a', encoding='utf-8') as fh:
-            fh.write(f"### SF receipts sync — {a.site.upper()} site — {mode} — {status}\n| receipts | n |\n|---|---:|\n" + ''.join(f'| {k} | {v} |\n' for k, v in sorted(c.items())) +
-                     f"\n| ledger lines | n | value |\n|---|---:|---:|\n| new | {ctx.n_new:,} | {ctx.v_new:,.0f} |\n| changed | {ctx.n_changed:,} | {ctx.v_changed:,.0f} |\n"
-                     f"| removed | {ctx.n_removed:,} | {ctx.v_removed:,.0f} |\n\nerrors: {len(ctx.errors)} | verified: {verified} (Σ diff {diff})\n")
-    if ctx.write:
-        entry = audit.summarize(ctx.aud, site=a.site, run_id=ctx.run_id, mode='receipts', lines_in_source=ctx.n_source, cards=cards, verified=verified, verify_diff=diff,
-                                reconcile=a.reconcile, duration_s=time.time() - t0, status=status, error=err, late_days=ctx.late_days,
-                                source=f'SMC dashboard ({a.site}): ' + ','.join(a.cards),
-                                note=(a.note + ' | ' if a.note else '') + 'receipts: ' + ', '.join(f'{k} {v}' for k, v in sorted(c.items())) + (f' | errors {len(ctx.errors)}' if ctx.errors else ''))
-        entry.update(late_lines=ctx.late, late_value=round(ctx.late_value, 2), by_month=ctx.by_month,
-                     min_new_date=min(ctx.new_dates) if ctx.new_dates else None, max_new_date=max(ctx.new_dates) if ctx.new_dates else None)
-        try:
-            record_run(store, entry, ctx.aud)                              # ALWAYS: a quiet day is also a recorded day (the health check needs the row)
-            if ctx.n_new or ctx.n_changed or ctx.n_removed:
-                try: store.refresh_daily()
-                except Exception as e: ctx.log(f'WARNING: refresh_sf_service_daily failed ({str(e)[:120]}); run  select refresh_sf_service_daily();  in the SQL editor')
-            lr = {k: entry[k] for k in ('run_id', 'lines_new', 'lines_changed', 'lines_removed', 'value_new')}
-            update_meta(store, {'built_at': dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'mode': 'receipts', 'last_run': lr, f'last_run_{a.site}': {**lr, 'status': status, 'verified': verified}})
-            store.commit()
-        except Exception as e:
-            ctx.log(f'ERROR: could not write the run log / actions ({str(e)[:200]})'); status = 'failed'
+    write_summary(ctx, f'SF receipts sync — {mode}', status, verified, diff)
+    if ctx.write: status = record_entry(a, ctx, store, ctx.aud, status, err, cards, verified, diff, t0)
     ctx.log(f'done in {time.time() - t0:.0f}s (run_id {ctx.run_id}, status {status})')
     if status == 'failed': return 1
     return 3 if (ctx.errors and not a.allow_errors) else 0
 
+def run_finalize(a, store, reg, t0):
+    """PHASE 3 (one session, after all workers): merge the workers' results, check dashboard == ledger, write the ONE log row of the site."""
+    with open(a.plan, encoding='utf-8') as fh: plan = json.load(fh)
+    a.site = plan['site']; ctx = new_ctx(a, plan['run_id']); ctx.write = True
+    ctx.dash, ctx.card_info, ctx.count, ctx.cards_used, ctx.reconcile = plan['dash'], plan['card_info'], dict(plan['count']), plan['cards'], plan['reconcile']
+    store = store or (L.MemoryStore(a.state_dir) if a.store == 'local' else L.SupabaseStore())
+    reg = reg or (LocalRegistry(a.state_dir, a.site) if a.store == 'local' else SupabaseRegistry(store, a.site))
+    files = sorted(glob.glob(os.path.join(a.results_dir, f'result_{a.site}_*.json')))
+    res = []
+    for f in files:
+        with open(f, encoding='utf-8') as fh: res.append(json.load(fh))
+    ctx.errors = list(plan['errors'])
+    for r in res:
+        ctx.n_new += r['n_new']; ctx.n_changed += r['n_changed']; ctx.n_removed += r['n_removed']; ctx.n_source += r['n_source']
+        ctx.v_new += r['v_new']; ctx.v_changed += r['v_changed']; ctx.v_removed += r['v_removed']; ctx.late += r['late']; ctx.late_value += r['late_value']
+        ctx.no_date += r['no_date']; ctx.no_date_value += r['no_date_value']; ctx.errors += r['errors']
+        for m, o in (r['by_month'] or {}).items():
+            t = ctx.by_month.setdefault(m, {'lines': 0, 'value': 0.0}); t['lines'] += o['lines']; t['value'] = round(t['value'] + o['value'], 2)
+        ctx.new_dates += [d for d in (r['min_new_date'], r['max_new_date']) if d]
+    status, err = plan['status'], plan.get('error')
+    wanted = len(plan['batches'])
+    if a.workers_result in ('failure', 'cancelled') or len(res) < wanted or any(r['status'] == 'failed' for r in res):
+        if status != 'failed': status = 'partial'
+        err = err or f'{wanted - len([r for r in res if r["status"] != "failed"])} of {wanted} parallel session(s) did not finish - everything they saved is kept and the next run continues'
+    elif status == 'ok' and ctx.errors: status = 'partial'
+    if ctx.errors and not err: err = f"{len(ctx.errors)} receipt(s) could not be read: {ctx.errors[0]['why']}"
+    rows = load_actions(store, ctx.run_id, a.site)
+    aud = [audit.action(x['receipt_id'], x['action'], card=x.get('card_flag'), decree=x.get('decree_number'), lines=x.get('lines'), units=x.get('units'),
+                        before=x.get('value_before'), after=x.get('value_after'), note=x.get('note')) for x in rows]
+    cards = verified = diff = None
+    try:
+        cards, verified, diff = verify(ctx, store, reg, plan['skipped'])
+        ctx.log(f"VERIFY [{a.site}]: dashboard vs ledger -> {'MATCH' if verified else 'MISMATCH'} (Σ|diff| {diff:,.2f}) " +
+                ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
+    except Exception as e:
+        ctx.log(f'WARNING: verification could not run ({str(e)[:150]})')
+    ctx.t_note = None
+    t_start = plan.get('t_start') or t0
+    write_summary(ctx, 'SF receipts sync — final', status, verified, diff)
+    status = record_entry(a, ctx, store, aud, status, err, cards, verified, diff, t_start)
+    ctx.log(f'FINAL [{a.site}] status {status}: receipts new {sum(1 for x in aud if x["action"] == "new")}, changed {sum(1 for x in aud if x["action"] == "changed")}, '
+            f'removed {sum(1 for x in aud if x["action"] == "removed")}, backfill {sum(1 for x in aud if x["action"] == "backfill")} | {len(res)}/{wanted} worker results')
+    if status == 'failed': return 1
+    return 3 if (status == 'partial' and not a.allow_errors) else 0
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description='Dashboard-driven daily feed of the State-fund line ledger (NEW and OLD SMC site).')
     ap.add_argument('--site', choices=['new', 'old'], default='new', help='which SMC dashboard to read (old uses SMC_OLD_USERNAME / SMC_OLD_PASSWORD)')
+    ap.add_argument('--phase', choices=['all', 'plan', 'work', 'finalize'], default='all',
+                    help='all = one process (default) | plan = decide what must be read, split it into batches | work = investigate one batch (run several in parallel) | finalize = verify + write the run log')
+    ap.add_argument('--plan', default='', help='work / finalize: the plan JSON written by --phase plan')
+    ap.add_argument('--plan-out', default='', help='plan: where to write the plan (default plan_<site>.json)')
+    ap.add_argument('--batch', type=int, default=0, help='work: which batch of the plan (0-based)')
+    ap.add_argument('--result', default='', help='work: result JSON path (default result_<site>_<batch>.json)')
+    ap.add_argument('--results-dir', default='results', help='finalize: folder holding the result_<site>_*.json files of the workers')
+    ap.add_argument('--workers-result', default='', help='finalize: outcome of the worker jobs (success / failure / cancelled / skipped)')
+    ap.add_argument('--per-batch', type=int, default=120, help='plan: about this many receipts to read per parallel session')
+    ap.add_argument('--max-batches', type=int, default=8, help='plan: hard ceiling on parallel sessions per site')
+    ap.add_argument('--stagger', type=float, default=0, help='work: wait a random 0..N seconds before logging in (sessions do not all log in in the same second)')
+    ap.add_argument('--login-attempts', type=int, default=6, help='login tries; a refused login is retried after 10-20 s')
     ap.add_argument('--reconcile', action='store_true', help='follow EVERY dashboard tab, re-check every decree, and add receipts missing from the loaded data (action "backfill")')
     ap.add_argument('--backfill-days', type=int, default=14, help='with --reconcile: a NEW receipt registered earlier than this many days ago is logged as "backfill" (absent from the loaded data)')
     ap.add_argument('--cards', default='P,R01', help='dashboard card flags to follow (P pending, R01 returned, A02/A0 under review ...)')
