@@ -14,6 +14,9 @@ What it does on every run
   5. writes one row to audit_sf_ingest_log, rebuilds audit_sf_service_daily (the table the module reads)
      and refreshes audit_settings['sf_ledger'] (banner in the module).
 
+v5: every line carries quantity + source_site (baseline | new | old); every non-initial run also writes one audit_sf_ingest_actions row per
+     touched receipt (new / changed / removed) and the units/receipts totals of audit_sf_ingest_log  (needs claims-audit-migration-v5-sync-monitor.sql)
+
 Stores:  Supabase (default, needs SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY)   |   --store local --state-dir DIR (offline test)
 Needs:   sf_service_ledger.py in the same folder (date + notes logic), pandas, requests, openpyxl, pyxlsb (only for .xlsb)
 
@@ -28,10 +31,11 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sf_service_ledger import serial_to_date, parse_notes, allocate, _has, read_xlsb_sheet   # noqa: E402
+import sf_sync_audit as audit   # noqa: E402
 
 LATE_DAYS_DEFAULT = 7
 PIECE_COLS = ['line_key', 'piece_no', 'receipt_id', 'decree_number', 'patient_id', 'item_name', 'cat', 'kind',
-              'service_date', 'main_date', 'value', 'main_value', 'line_value', 'content_hash']
+              'service_date', 'main_date', 'value', 'main_value', 'line_value', 'content_hash', 'quantity', 'source_site']
 
 
 # ───────────────────────────── reading / normalising ─────────────────────────────
@@ -92,12 +96,14 @@ def build_pieces(A):
         cat = 'drug' if (_has(r.Unit) or _has(r.Unified)) else 'service'
         pid, dec, price = _id(r.ID_Number), _id(r.Decree_Number), float(r.Price)
         item = str(r.Item_Name)[:200]
-        info[r.line_key] = {'hash': r.content_hash, 'value': price, 'main': main}
+        qty = float(r.Quantity)
+        info[r.line_key] = {'hash': r.content_hash, 'value': price, 'main': main, 'qty': qty, 'rid': r.rid_n, 'dec': dec}
         for i, (d, sh) in enumerate(al):
             P.append({'line_key': r.line_key, 'piece_no': i, 'receipt_id': r.rid_n, 'decree_number': dec, 'patient_id': pid,
                       'item_name': item, 'cat': cat, 'kind': kind, 'service_date': d.isoformat(), 'main_date': main.isoformat(),
                       'value': round(price * sh, 4), 'main_value': round(price, 4) if i == 0 else 0.0,
-                      'line_value': round(price, 4), 'content_hash': r.content_hash})
+                      'line_value': round(price, 4), 'content_hash': r.content_hash,
+                      'quantity': round(qty, 4) if i == 0 else 0.0})
     return P, info, st
 
 
@@ -108,9 +114,9 @@ class MemoryStore:
     def __init__(self, state_dir):
         self.dir = state_dir; os.makedirs(state_dir, exist_ok=True); self.f = os.path.join(state_dir, 'state.pkl')
         s = pd.read_pickle(self.f) if os.path.exists(self.f) else {}
-        self.lines = s.get('lines', pd.DataFrame(columns=PIECE_COLS + ['first_seen', 'run_id', 'removed_at']))
-        self.logs = s.get('logs', []); self.daily = s.get('daily'); self.meta = s.get('meta')
-    def _save(self): pd.to_pickle({'lines': self.lines, 'logs': self.logs, 'daily': self.daily, 'meta': self.meta}, self.f)
+        self.lines = s.get('lines', pd.DataFrame(columns=PIECE_COLS + ['first_seen', 'run_id', 'removed_at', 'card_flag']))
+        self.logs = s.get('logs', []); self.actions = s.get('actions', []); self.daily = s.get('daily'); self.meta = s.get('meta')
+    def _save(self): pd.to_pickle({'lines': self.lines, 'logs': self.logs, 'actions': self.actions, 'daily': self.daily, 'meta': self.meta}, self.f)
     def state(self):
         z = self.lines[self.lines.piece_no == 0]
         return {k: (h, fs, ra is not None and not pd.isna(ra), float(v)) for k, h, fs, ra, v in zip(z.line_key, z.content_hash, z.first_seen, z.removed_at, z.line_value)}
@@ -121,6 +127,10 @@ class MemoryStore:
     def mark_removed(self, keys, day):
         m = self.lines.line_key.isin(set(keys)); self.lines.loc[m, 'removed_at'] = day
     def write_log(self, e): self.logs.append(e)
+    def write_actions(self, rows): self.actions.extend(rows)
+    def lines_of(self, keys):
+        z = self.lines[(self.lines.piece_no == 0) & self.lines.line_key.isin(set(keys))]
+        return {r.line_key: {'receipt_id': r.receipt_id, 'quantity': r.quantity, 'line_value': float(r.line_value), 'source_site': r.source_site} for r in z.itertuples()}
     def refresh_daily(self):
         L = self.lines[self.lines.removed_at.isna()].copy()
         for c in ('value', 'main_value'): L[c] = L[c].astype(float)
@@ -167,6 +177,14 @@ class SupabaseStore:
         keys = list(keys)
         for i in range(0, len(keys), 80): self._req('PATCH', 'audit_sf_service_lines?line_key=in.(' + ','.join(keys[i:i + 80]) + ')', data=json.dumps({'removed_at': day}))
     def write_log(self, e): self._req('POST', 'audit_sf_ingest_log', data=json.dumps([e]), headers={'Prefer': 'return=minimal'})
+    def write_actions(self, rows):
+        for i in range(0, len(rows), 500): self._req('POST', 'audit_sf_ingest_actions', data=json.dumps(rows[i:i + 500]), headers={'Prefer': 'return=minimal'})
+    def lines_of(self, keys):
+        out = {}; keys = list(keys)
+        for i in range(0, len(keys), 80):
+            for x in self._req('GET', 'audit_sf_service_lines?select=line_key,receipt_id,quantity,line_value,source_site&piece_no=eq.0&line_key=in.(' + ','.join(keys[i:i + 80]) + ')').json():
+                out[x['line_key']] = {'receipt_id': x['receipt_id'], 'quantity': x['quantity'], 'line_value': float(x['line_value']), 'source_site': x['source_site']}
+        return out
     def refresh_daily(self): self._req('POST', 'rpc/refresh_sf_service_daily', data='{}')
     def set_meta(self, m):
         self._req('POST', 'audit_settings?on_conflict=key', data=json.dumps([{'key': 'sf_ledger', 'value': m}]), headers={'Prefer': 'resolution=merge-duplicates,return=minimal'})
@@ -179,6 +197,31 @@ def diff(src, state, full):
     changed = [k for k, v in src.items() if k in state and (v['hash'] != state[k][0] or state[k][2])]      # edited, or reappeared after removal
     removed = [k for k, s in state.items() if full and k not in src and not s[2]]
     return new, changed, removed
+
+def receipt_actions(info, state, new, changed, removed, stored):
+    """one action per touched RECEIPT.  new = none of its lines was stored before; removed = every stored line is gone from the source;
+    anything else that moved (edited line, extra line, one line gone) = changed with before/after totals.  stored = store.lines_of(changed + removed)."""
+    nset, cset = set(new), set(changed)
+    by_rid = {}
+    for k, v in info.items(): by_rid.setdefault(v['rid'], []).append(k)
+    touched = {info[k]['rid'] for k in nset | cset}
+    out = []
+    for rid in sorted(touched):
+        ks = by_rid[rid]; was = [k for k in ks if k in state and not state[k][2]]
+        after = sum(info[k]['value'] for k in ks); units = sum(info[k]['qty'] for k in ks)
+        dec = next((info[k]['dec'] for k in ks if info[k]['dec']), None)
+        gone = [k for k in removed if stored.get(k, {}).get('receipt_id') == rid]
+        before = sum(state[k][3] for k in was) + sum(stored[k]['line_value'] for k in gone if k not in was)
+        out.append(audit.action(rid, 'new' if not was and not gone else 'changed', decree=dec, lines=len(ks), units=units,
+                                before=None if not was and not gone else before, after=after))
+    src_rids = set(by_rid)
+    rem = {}
+    for k in removed:
+        r = stored.get(k)
+        if r and r['receipt_id'] not in src_rids: rem.setdefault(r['receipt_id'], []).append(r)
+    for rid, rows in sorted(rem.items()):
+        out.append(audit.action(rid, 'removed', lines=len(rows), units=sum(float(x['quantity'] or 0) for x in rows), before=sum(x['line_value'] for x in rows)))
+    return out
 
 def run(a):
     t0 = time.time(); today = dt.date.today().isoformat(); run_id = int(time.time())
@@ -196,6 +239,9 @@ def run(a):
     new, changed, removed = diff(info, state, a.full)
     if a.full and active and len(info) < 0.9 * active and not a.force:
         sys.exit(f'REFUSING: the source has {len(info):,} lines but {active:,} are stored (<90%). A partial file in --full mode would mark real lines as removed. Use --force if this is intended.')
+    stored = store.lines_of(list(changed) + list(removed)) if (mode != 'initial' and (changed or removed)) else {}
+    actions = receipt_actions(info, state, new, changed, removed, stored) if mode != 'initial' else []
+    site = 'baseline' if mode == 'initial' else a.site
     newv = sum(info[k]['value'] for k in new); chgv = sum(info[k]['value'] for k in changed); remv = sum(state[k][3] for k in removed)
     cutoff = (dt.date.today() - dt.timedelta(days=a.late_days)).isoformat()
     late = [k for k in new if info[k]['main'].isoformat() < cutoff] if mode != 'initial' else []
@@ -208,6 +254,12 @@ def run(a):
              'value_new': round(newv, 2), 'value_changed': round(chgv, 2), 'value_removed': round(remv, 2),
              'late_lines': len(late), 'late_value': round(sum(info[k]['value'] for k in late), 2), 'late_days': a.late_days,
              'min_new_date': min(nd) if nd else None, 'max_new_date': max(nd) if nd else None, 'by_month': bym, 'note': a.note or None}
+    sm = audit.summarize(actions, site=site, run_id=run_id, mode=mode, lines_in_source=len(info), duration_s=time.time() - t0)
+    if mode == 'initial':        # the delivered data: its units/receipts are the baseline the later runs are traced from
+        sm.update(receipts_new=len({v['rid'] for v in info.values()}), units_new=round(sum(v['qty'] for v in info.values()), 2))
+    entry.update({k: sm[k] for k in ('site', 'status', 'receipts_new', 'receipts_changed', 'receipts_removed', 'receipts_backfill', 'lines_backfill', 'units_new', 'units_changed',
+                                       'units_removed', 'units_backfill', 'value_backfill', 'value_changed_delta', 'duration_s')})
+    print(f"receipts: NEW {sm['receipts_new']:,} | CHANGED {sm['receipts_changed']:,} | REMOVED {sm['receipts_removed']:,}   units: new {sm['units_new']:,.0f} | changed {sm['units_changed']:,.0f} | removed {sm['units_removed']:,.0f}")
     print(f"NEW {len(new):,} ({newv:,.0f}) | CHANGED {len(changed):,} ({chgv:,.0f}) | REMOVED {len(removed):,} ({remv:,.0f}) | late new lines (> {a.late_days} d old): {len(late):,} ({entry['late_value']:,.0f})")
     for m in sorted(bym)[-6:]: print(f'   new by dispensing month {m}: {bym[m]["lines"]:,} lines, {bym[m]["value"]:,.0f}')
     summ = os.environ.get('GITHUB_STEP_SUMMARY')
@@ -219,15 +271,17 @@ def run(a):
                      f"| late new (> {a.late_days} d old) | {len(late):,} | {entry['late_value']:,.0f} |\n")
     if a.dry_run: print('DRY RUN — nothing written.'); return entry
     first = {k: state[k][1] for k in changed if k in state}
+    origin = {k: (stored.get(k) or {}).get('source_site') or 'baseline' for k in changed}      # an edited baseline line stays 'baseline'
     touch = set(new) | set(changed)
     rows = []
     for p in P:
         if p['line_key'] in touch:
-            rows.append({**p, 'first_seen': first.get(p['line_key'], today), 'run_id': run_id, 'removed_at': None})
+            rows.append({**p, 'first_seen': first.get(p['line_key'], today), 'run_id': run_id, 'removed_at': None, 'source_site': origin.get(p['line_key'], site)})
     if changed: store.delete_keys(changed)
     store.insert(rows)
     if removed: store.mark_removed(removed, today)
     store.write_log(entry)
+    if actions: store.write_actions([{**x, 'run_id': run_id, 'site': site} for x in actions])
     store.refresh_daily()
     if store.name == 'local':
         total = round(float(store.daily.value.sum()), 2); base = round(float(store.daily.value_main.sum()), 2)
@@ -250,6 +304,7 @@ def main():
     ap.add_argument('--late-days', type=int, default=LATE_DAYS_DEFAULT, help='a NEW line dispensed more than this many days ago counts as a late entry')
     ap.add_argument('--new-site-start', default='2026-01-15')
     ap.add_argument('--batch', type=int, default=1000)
+    ap.add_argument('--site', choices=['new', 'old'], default='new', help='which SMC site the files / lines come from (tagged on every NEW line and on the run log)')
     ap.add_argument('--note', default='')
     run(ap.parse_args())
 
