@@ -1,26 +1,28 @@
-name: SF receipts sync (dashboard -> ledger, daily, NEW + OLD site, parallel sessions)
+name: SF receipts sync (dashboard -> ledger, daily, NEW then OLD site, parallel sessions per site)
 
 # HOW A RUN WORKS
-#   1) plan      ONE session per site (new, then old). Reads the dashboard cards and every decree's receipt list, compares number + decree + VALUE with the
-#                database and decides what is really worth opening:
-#                  - receipt unknown, or same receipt number with a DIFFERENT value, or gone / back  -> investigate
-#                  - receipt number, decree and value all equal to the database                        -> never opened again
-#                  - decree whose dashboard row did not change since the last look                    -> its receipt list is not even requested
-#                The decrees that need work are split into batches (all receipts of one decree stay together).
-#   2) sync_new / sync_old   ONE JOB PER BATCH, all running at the same time. Each job logs in to the site with the same account (a refused login is retried
-#                after 10-20 s), investigates only its batch, and writes the ledger + registry + per-receipt audit rows.
-#   3) finalize_new / finalize_old   after every worker finished: merges the workers' figures, checks dashboard == ledger and writes the ONE log row of
-#                the site that the «مراقبة المزامنة اليومية» tab shows (also on a quiet day).
-#   4) health    turns the run red when a site did not run, failed, or ended with dashboard != ledger.
-# The first run (and the first run of the old site) investigates everything once - that is the long one. After that each day only new / modified receipts
-# are opened. A run that is stopped half way simply continues on the next run (the state lives in the database).
+#   setup          reads the inputs.
+#   NEW site:  plan_new -> sync_new (parallel batches) -> finalize_new
+#   OLD site:  plan_old -> sync_old (parallel batches) -> finalize_old        <- starts only AFTER finalize_new
+#   health         turns the run red when a site did not run, failed, or ended with dashboard != ledger.
 #
-# Needs: claims-audit-migration-v4.sql, claims-audit-migration-v5-sync-monitor.sql AND claims-audit-migration-v5b-two-sites.sql applied once;
+# The two sites run ONE AFTER THE OTHER on purpose: both dashboards list some of the same receipts and both write the same shared ledger. Run at the
+# same time they each saw the same "edit" and logged it twice. Now the second site finds the ledger already up to date and only logs what is really new.
+#
+# WHAT IS FOLLOWED (per site)
+#   P     bills saved at the hospital, not yet claimed                       -> can still be edited
+#   R01   decrees returned to the hospital for correction                    -> the receipts most likely to change (value, items, dates, notes)
+#   A01 A02 and every other review stage (A03, A04 ... as soon as the dashboard shows a count above zero; found automatically from the dashboard)
+#   Approved receipts (status M1 = معتمد - إدارة شئون العلاج) are NEVER read or written: they can not change any more and their data comes from the claim files.
+#   A receipt that is followed while editable gets one last read when it turns M1, so its final value is the one stored.
+#   Editable receipts whose total did not change are still re-read every few days (reread_days), because an edit of dispensing dates or notes does not move the total.
+#   Both dashboards are the same host: NEW = hospital 102233 (type 1), OLD = hospital 101813 (type 42, all dates since ever).
+#
+# Needs: claims-audit-migration-v4.sql, -v5-sync-monitor.sql, -v5b-two-sites.sql AND claims-audit-migration-v6-site-keys.sql applied once (in that order);
 #        sf_receipt_sync.py + sf_sync_audit.py + sf_ledger_incremental.py + sf_service_ledger.py in the repo ROOT.
 # Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
 #          NEW site: SMC_RECEIPTS_USERNAME / SMC_RECEIPTS_PASSWORD   (falls back to SMC_USERNAME_3 / SMC_PASSWORD_3)
-#          OLD site: SMC_OLD_USERNAME / SMC_OLD_PASSWORD             (+ optional SMC_OLD_BASE_URL if the old site has another address)
-#          If the OLD-site secrets are missing the old site is NOT read and the health job turns the run red; the new site still runs.
+#          OLD site: SMC_OLD_USERNAME / SMC_OLD_PASSWORD             (+ optional SMC_OLD_BASE_URL, SMC_OLD_HOSPITAL_ID, SMC_OLD_HOSPITAL_TYPES)
 # Scheduled workflows run from the default branch only, and GitHub pauses them after 60 days without any repository activity.
 
 on:
@@ -42,7 +44,7 @@ on:
         type: boolean
         default: false
       deep:
-        description: 'Re-list every decree even if its dashboard row did not change (receipts that match the database are still not opened)'
+        description: 'Re-list every decree even if its dashboard row did not change'
         type: boolean
         default: false
       reconcile:
@@ -50,8 +52,11 @@ on:
         type: boolean
         default: false
       cards:
-        description: 'Dashboard cards to follow (comma separated flags)'
-        default: 'P,R01'
+        description: 'Dashboard cards to follow (comma separated). Review stages that later get receipts are added automatically.'
+        default: 'P,R01,A01,A02'
+      reread_max:
+        description: 'Editable receipts with an unchanged total that are re-read per site and run (dispensing dates / notes edits). 0 = off'
+        default: '300'
       per_batch:
         description: 'About this many receipts to investigate per parallel session'
         default: '120'
@@ -71,34 +76,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  plan:
+  setup:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 5
     outputs:
-      sites:      ${{ steps.s.outputs.sites }}
-      wflags:     ${{ steps.s.outputs.wflags }}
-      new_count:  ${{ steps.pnew.outputs.new_count }}
-      new_matrix: ${{ steps.pnew.outputs.new_matrix }}
-      new_plan:   ${{ steps.pnew.outputs.new_plan }}
-      old_count:  ${{ steps.pold.outputs.old_count }}
-      old_matrix: ${{ steps.pold.outputs.old_matrix }}
-      old_plan:   ${{ steps.pold.outputs.old_plan }}
+      sites:    ${{ steps.s.outputs.sites }}
+      run_new:  ${{ steps.s.outputs.run_new }}
+      run_old:  ${{ steps.s.outputs.run_old }}
+      pflags:   ${{ steps.s.outputs.pflags }}
+      wflags:   ${{ steps.s.outputs.wflags }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
-
       - name: Decide what to run
         id: s
         env:
           S: ${{ github.event.inputs.sites || 'both' }}
-          CARDS: ${{ github.event.inputs.cards || 'P,R01' }}
+          CARDS: ${{ github.event.inputs.cards || 'P,R01,A01,A02' }}
+          RR: ${{ github.event.inputs.reread_max || '300' }}
           LIMIT: ${{ github.event.inputs.limit_decrees || '0' }}
           PERB: ${{ github.event.inputs.per_batch || '120' }}
           MAXB: ${{ github.event.inputs.max_batches || '8' }}
@@ -112,7 +105,7 @@ jobs:
             old) echo "sites=old" >> "$GITHUB_OUTPUT"; echo "run_new=false" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "sites=new,old" >> "$GITHUB_OUTPUT"; echo "run_new=true" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
           esac
-          PF="--cards $CARDS --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
+          PF="--cards $CARDS --reread-max $RR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
           WF=""
           if [ "$DRY" = "true" ];       then PF="$PF --dry-run";   WF="$WF --dry-run";   fi
           if [ "$PLAN" = "true" ];      then PF="$PF --plan-only"; fi
@@ -121,62 +114,59 @@ jobs:
           echo "pflags=$PF" >> "$GITHUB_OUTPUT"
           echo "wflags=$WF" >> "$GITHUB_OUTPUT"
 
+  # ═════════════════════════════════ NEW site ═════════════════════════════════
+  plan_new:
+    needs: setup
+    if: needs.setup.outputs.run_new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      count:  ${{ steps.p.outputs.new_count }}
+      matrix: ${{ steps.p.outputs.new_matrix }}
+      plan:   ${{ steps.p.outputs.new_plan }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
       - name: Plan - NEW site
-        id: pnew
-        if: steps.s.outputs.run_new == 'true'
+        id: p
         continue-on-error: true            # a failed plan already wrote its 'failed' log row; the old site must still run
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
           SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
-          PFLAGS: ${{ steps.s.outputs.pflags }}
+          PFLAGS: ${{ needs.setup.outputs.pflags }}
           NOTE: ${{ github.event.inputs.note || '' }}
         run: python sf_receipt_sync.py --phase plan --site new $PFLAGS --report receipt_actions_new.csv --note "$NOTE"
-
-      - name: Plan - OLD site
-        id: pold
-        if: steps.s.outputs.run_old == 'true'
-        continue-on-error: true
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
-          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
-          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
-          PFLAGS: ${{ steps.s.outputs.pflags }}
-          NOTE: ${{ github.event.inputs.note || '' }}
-        run: python sf_receipt_sync.py --phase plan --site old $PFLAGS --report receipt_actions_old.csv --note "$NOTE"
-
-      - name: Keep the plans (the parallel sessions read them)
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: plan
-          path: plan_*.json
+          name: plan-new
+          path: plan_new.json
           if-no-files-found: ignore
           retention-days: 3
-
-      - name: Keep the per-receipt decisions
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: receipt-decisions
-          path: receipt_actions_*.csv
+          name: receipt-decisions-new
+          path: receipt_actions_new.csv
           if-no-files-found: ignore
           retention-days: 14
 
-  # ───────────────────────── parallel sessions: NEW site ─────────────────────────
   sync_new:
-    needs: plan
-    if: needs.plan.outputs.new_count != '' && needs.plan.outputs.new_count != '0' && github.event.inputs.plan_only != 'true'
+    needs: [setup, plan_new]
+    if: needs.plan_new.outputs.count != '' && needs.plan_new.outputs.count != '0' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false                     # one session failing never stops the others
       max-parallel: 10
       matrix:
-        batch: ${{ fromJSON(needs.plan.outputs.new_matrix) }}
+        batch: ${{ fromJSON(needs.plan_new.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -186,14 +176,14 @@ jobs:
       - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
       - uses: actions/download-artifact@v4
         with:
-          name: plan
+          name: plan-new
       - name: Investigate batch ${{ matrix.batch.name }} (NEW site)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
           SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
-          WFLAGS: ${{ needs.plan.outputs.wflags }}
+          WFLAGS: ${{ needs.setup.outputs.wflags }}
         run: python sf_receipt_sync.py --phase work --site new --plan plan_new.json --batch ${{ matrix.batch.idx }} --stagger 20 $WFLAGS --result result_new_${{ matrix.batch.idx }}.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -203,48 +193,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  # ───────────────────────── parallel sessions: OLD site ─────────────────────────
-  sync_old:
-    needs: plan
-    if: needs.plan.outputs.old_count != '' && needs.plan.outputs.old_count != '0' && github.event.inputs.plan_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 10
-      matrix:
-        batch: ${{ fromJSON(needs.plan.outputs.old_matrix) }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
-      - uses: actions/download-artifact@v4
-        with:
-          name: plan
-      - name: Investigate batch ${{ matrix.batch.name }} (OLD site)
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
-          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
-          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
-          WFLAGS: ${{ needs.plan.outputs.wflags }}
-        run: python sf_receipt_sync.py --phase work --site old --plan plan_old.json --batch ${{ matrix.batch.idx }} --stagger 20 $WFLAGS --result result_old_${{ matrix.batch.idx }}.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: result-old-${{ matrix.batch.idx }}
-          path: result_old_${{ matrix.batch.idx }}.json
-          if-no-files-found: ignore
-          retention-days: 3
-
-  # ───────────────────────── finalize: verify + the ONE log row per site ─────────────────────────
   finalize_new:
-    needs: [plan, sync_new]
-    if: always() && needs.plan.outputs.new_plan == 'true' && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
+    needs: [setup, plan_new, sync_new]
+    if: always() && needs.plan_new.outputs.plan == 'true' && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -256,7 +207,7 @@ jobs:
       - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
       - uses: actions/download-artifact@v4
         with:
-          name: plan
+          name: plan-new
       - uses: actions/download-artifact@v4
         continue-on-error: true            # no workers ran (nothing to investigate) = no results
         with:
@@ -270,9 +221,90 @@ jobs:
           WORKERS: ${{ needs.sync_new.result }}
         run: python sf_receipt_sync.py --phase finalize --site new --plan plan_new.json --results-dir results --workers-result "$WORKERS"
 
+  # ═════════════════════════════════ OLD site (starts after the NEW site is completely finished) ═════════════════════════════════
+  plan_old:
+    needs: [setup, finalize_new]
+    if: always() && needs.setup.result == 'success' && needs.setup.outputs.run_old == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      count:  ${{ steps.p.outputs.old_count }}
+      matrix: ${{ steps.p.outputs.old_matrix }}
+      plan:   ${{ steps.p.outputs.old_plan }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
+      - name: Plan - OLD site
+        id: p
+        continue-on-error: true
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+          PFLAGS: ${{ needs.setup.outputs.pflags }}
+          NOTE: ${{ github.event.inputs.note || '' }}
+        run: python sf_receipt_sync.py --phase plan --site old $PFLAGS --report receipt_actions_old.csv --note "$NOTE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plan-old
+          path: plan_old.json
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: receipt-decisions-old
+          path: receipt_actions_old.csv
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sync_old:
+    needs: [setup, plan_old]
+    if: needs.plan_old.outputs.count != '' && needs.plan_old.outputs.count != '0' && github.event.inputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        batch: ${{ fromJSON(needs.plan_old.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan-old
+      - name: Investigate batch ${{ matrix.batch.name }} (OLD site)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+          WFLAGS: ${{ needs.setup.outputs.wflags }}
+        run: python sf_receipt_sync.py --phase work --site old --plan plan_old.json --batch ${{ matrix.batch.idx }} --stagger 20 $WFLAGS --result result_old_${{ matrix.batch.idx }}.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-old-${{ matrix.batch.idx }}
+          path: result_old_${{ matrix.batch.idx }}.json
+          if-no-files-found: ignore
+          retention-days: 3
+
   finalize_old:
-    needs: [plan, sync_old]
-    if: always() && needs.plan.outputs.old_plan == 'true' && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
+    needs: [setup, plan_old, sync_old]
+    if: always() && needs.plan_old.outputs.plan == 'true' && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -284,7 +316,7 @@ jobs:
       - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
       - uses: actions/download-artifact@v4
         with:
-          name: plan
+          name: plan-old
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
@@ -300,7 +332,7 @@ jobs:
 
   health:
     # turns the run red when a site did not run / failed / ended with dashboard != ledger (skipped for dry runs and plan-only runs)
-    needs: [plan, finalize_new, finalize_old]
+    needs: [setup, finalize_new, finalize_old]
     if: always() && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -314,5 +346,5 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          SITES: ${{ needs.plan.outputs.sites }}
+          SITES: ${{ needs.setup.outputs.sites }}
         run: python sf_sync_audit.py --check --sites "$SITES" --max-age-hours 3
