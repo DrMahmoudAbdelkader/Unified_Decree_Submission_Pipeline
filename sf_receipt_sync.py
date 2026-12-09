@@ -65,7 +65,10 @@ import sf_ledger_incremental as L          # load_lines / build_pieces / MemoryS
 BASE_URL_DEFAULT = 'https://smc.smcegy.com'
 FINAL_STATUSES = {'M1'}            # receipts in these statuses are no longer followed by the "departed" sweep (override: --final-statuses)
 ALL_CARDS = ['A01', 'A02', 'A0', 'PAID', 'P', 'R01']      # every tab of the dashboard (used by --reconcile)
-DATE_FROM_DEFAULT = {'new': '2026-01-15', 'old': '2020-01-01'}
+DATE_FROM_DEFAULT = {'new': '2026-01-09', 'old': '0001-11-09'}      # exactly what the dashboard itself sends (HAR): new = start of the new hospital, old = "since ever"
+SITE_DEFAULTS = {'new': ('102233', '1'), 'old': ('101813', '42')}   # (HospitalID, HospitalTypes) of the two dashboards - same host, different hospital entry
+CARD_RE = re.compile(r'^(P|R\d+|A\d+)$')                            # cards that hold receipts which can still be edited: unclaimed, returned, any review stage
+DEFAULT_CARDS = 'P,R01,A01,A02'
 EXPORT_COLS = ['ID_Number', 'Decree_Number', 'Receipt_ID', 'Item_Name', 'Quantity', 'Unit', 'Price', 'Dispensing_Date', 'Notes']
 
 _AR = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', '01234567890123456789')
@@ -136,6 +139,15 @@ def parse_card_summary(html):
         if len(ths) >= 3 and 'الإجمالي' in ar(ths[0]):
             return int(num(ths[1]) or 0), num(ths[2])
     return None
+
+def parse_dashboard_cards(html):
+    """Dashboard page -> {flag: count} for every card that is a link (the dashboard only renders a link when the count is above zero)."""
+    soup = BeautifulSoup(html, 'html.parser'); out = {}
+    for a in soup.find_all('a', href=True):
+        m = re.search(r'DashboardDrillDown\?.*?[?&]flag=([A-Za-z0-9]+)', a['href'].replace('&amp;', '&'))
+        n = num(txt(a))
+        if m and n is not None: out[m.group(1)] = int(n)
+    return out
 
 def parse_receipts_list(html):
     """POST GetHospitalDecreeReceipts -> list of receipts of the decree, or None when the table is missing
@@ -273,9 +285,22 @@ class SMC:
 
     # —— the four calls of the manual flow ——
     def _qs(self, flag, d_from, d_to, page=None):
-        f = lambda d: quote(f'{d.month:02d}/{d.day:02d}/{d.year} 00:00:00', safe='')
+        f = lambda d: quote(f'{d.month:02d}/{d.day:02d}/{d.year:04d} 00:00:00', safe='')
         q = f'dateFrom={f(d_from)}&dateTo={f(d_to)}&flag={flag}&HospitalID={self.hid}&HospitalTypes={self.htype}'
         return q + (f'&page={page}' if page else '')
+
+    def discover_cards(self, d_from, d_to):
+        """The dashboard's own card counts {flag: n}. Any card that gets more than zero receipts at some point is therefore found without a code change.
+        Best effort: {} when the page can not be read (the caller then keeps the configured cards)."""
+        try:
+            r = self.request('GET', '/smc/Decrees/Dashboard')
+            tok = BeautifulSoup(r.text, 'html.parser').find('input', {'name': '__RequestVerificationToken'})
+            data = {'dateFrom': d_from.isoformat(), 'dateTo': d_to.isoformat(), 'HospitalTypes': self.htype, 'HospitalName': '', 'HospitalID': self.hid}
+            if tok and tok.get('value'): data['__RequestVerificationToken'] = tok['value']
+            r = self.request('POST', '/smc/Decrees/Dashboard', data=data, headers={'Referer': f'{self.base}/smc/Decrees/Dashboard'})
+            return parse_dashboard_cards(r.text) if r.status_code == 200 else {}
+        except FetchFailed: raise
+        except Exception: return {}
 
     def card_summary(self, flag, d_from, d_to):
         r = self.request('GET', '/smc/Decrees/DashboardDrillDown?' + self._qs(flag, d_from, d_to))
@@ -313,11 +338,19 @@ class LocalRegistry:
     def commit(self): json.dump({'receipts': self.receipts, 'decrees': self.decrees, 'events': self.events}, open(self.f, 'w', encoding='utf-8'), ensure_ascii=False)
     def receipts_of_decrees(self, decrees):
         ds = set(decrees); return [dict(r) for r in self.receipts.values() if r['decree_number'] in ds and (r.get('source_site') or 'new') == self.site]
-    def decree_states(self, decrees): return {d: dict(self.decrees[d]) for d in decrees if d in self.decrees and (self.decrees[d].get('source_site') or 'new') == self.site}
+    def decree_states(self, decrees): return {d: dict(self.decrees[f'{self.site}|{d}']) for d in decrees if f'{self.site}|{d}' in self.decrees}
     def upsert_receipts(self, rows):
-        for r in rows: self.receipts.setdefault(r['receipt_id'], {}).update(r)
+        for r in rows: self.receipts.setdefault(f"{self.site}|{r['receipt_id']}", {}).update({**r, 'source_site': self.site})
     def upsert_decrees(self, rows):
-        for r in rows: self.decrees.setdefault(r['decree_number'], {}).update(r)
+        for r in rows: self.decrees.setdefault(f"{self.site}|{r['decree_number']}", {}).update({**r, 'source_site': self.site})
+    def reset_receipts(self, rids):
+        for r in rids:
+            x = self.receipts.get(f'{self.site}|{r}')
+            if x: x['receipt_value'] = None; x['items_count'] = None
+    def stale_receipts(self, final_statuses, before, limit):
+        c = [r for r in self.receipts.values() if (r.get('source_site') or 'new') == self.site and not r.get('removed_at') and (r.get('status') or '') not in final_statuses
+             and str(r.get('last_investigated') or '') < before]
+        return sorted(c, key=lambda r: str(r.get('last_investigated') or ''))[:limit]
     def add_events(self, rows): self.events += rows
     def open_receipts(self, exclude_decrees, final_statuses, limit):
         ex = set(exclude_decrees)
@@ -332,6 +365,7 @@ class SupabaseRegistry:
     def preflight(self):
         need = {'audit_sf_receipts?select=source_site&limit=1': 'claims-audit-migration-v5b-two-sites.sql (audit_sf_receipts.source_site)',
                 'audit_sf_decree_state?select=source_site&limit=1': 'claims-audit-migration-v5b-two-sites.sql (audit_sf_decree_state.source_site)',
+                'audit_sf_receipt_events?select=source_site&limit=1': 'claims-audit-migration-v6-site-keys.sql (audit_sf_receipt_events.source_site)',
                 'audit_sf_ingest_actions?select=id&limit=1': 'claims-audit-migration-v5-sync-monitor.sql (audit_sf_ingest_actions)',
                 'audit_sf_ingest_log?select=site,status,verified,cards&limit=1': 'claims-audit-migration-v5-sync-monitor.sql (audit_sf_ingest_log columns)'}
         bad = []
@@ -362,8 +396,17 @@ class SupabaseRegistry:
             for r in c: groups.setdefault(tuple(sorted(r)), []).append(r)
             for g in groups.values():
                 self.s._req('POST', f'{table}?on_conflict={key}', data=json.dumps(g), headers={'Prefer': 'resolution=merge-duplicates,return=minimal'})
-    def upsert_receipts(self, rows): self._upsert('audit_sf_receipts', 'receipt_id', rows)
-    def upsert_decrees(self, rows): self._upsert('audit_sf_decree_state', 'decree_number', rows)
+    def upsert_receipts(self, rows): self._upsert('audit_sf_receipts', 'source_site,receipt_id', [{**r, 'source_site': self.site} for r in rows])
+    def upsert_decrees(self, rows): self._upsert('audit_sf_decree_state', 'source_site,decree_number', [{**r, 'source_site': self.site} for r in rows])
+    def reset_receipts(self, rids):
+        """self-heal: forget the stored total of receipts the ledger does not match, so the next run reads them again (PATCH only touches existing rows)"""
+        for c in chunks([str(r) for r in rids], 80):
+            self.s._req('PATCH', f'audit_sf_receipts?source_site=eq.{self.site}&receipt_id=in.(' + ','.join(c) + ')', data=json.dumps({'receipt_value': None, 'items_count': None}),
+                        headers={'Prefer': 'return=minimal'})
+    def stale_receipts(self, final_statuses, before, limit):
+        fin = ','.join(f'"{x}"' for x in sorted(final_statuses)) or '""'
+        return self.s._req('GET', f'audit_sf_receipts?select=receipt_id,decree_number,patient_id&removed_at=is.null&source_site=eq.{self.site}&status=not.in.({fin})'
+                                  f'&or=(last_investigated.is.null,last_investigated.lt.{before})&order=last_investigated.asc.nullsfirst&limit={limit}').json()
     def add_events(self, rows):
         for c in chunks(rows, 500):
             g = {}
@@ -422,9 +465,15 @@ def update_meta(store, patch):
 
 
 # ═════════════════════════════ decisions (pure) ═════════════════════════════
-def decide(rec, reg, ledger, tol):
+def decide(rec, reg, ledger, tol, final=FINAL_STATUSES, recheck=False):
     """rec = row of the decree's receipt list, reg = registry row or None, ledger = {line_key: (...)} of that receipt (only used when reg is None).
-    -> (action, old_value)"""
+    -> (action, old_value)
+    FINAL   = approved by the treatment-affairs department (M1). It can never be edited again and its data comes from the claim files: never read, never written.
+              (A receipt we followed while it was still editable gets ONE last look when it turns M1, so its final value is the one stored.)
+    RECHECK = still editable (unclaimed / returned / under review), total unchanged since the last read, but not read for `--reread-days` days: an edit of its
+              dispensing dates or notes does not change the total, so the total alone can not reveal it."""
+    st = rec.get('status') or ''
+    if st in final and (reg is None or (reg.get('status') or '') in final): return 'FINAL', (reg or {}).get('receipt_value')
     if reg is None:
         active = [v[3] for v in (ledger or {}).values() if not v[2]]
         if active:
@@ -433,10 +482,11 @@ def decide(rec, reg, ledger, tol):
     if reg.get('removed_at'): return 'REAPPEARED', reg.get('receipt_value')
     if reg.get('receipt_value') is None or reg.get('items_count') is None: return 'NEW', reg.get('receipt_value')   # earlier read never finished
     if abs(float(reg['receipt_value']) - rec['value']) > tol: return 'EDITED', float(reg['receipt_value'])
+    if recheck and st not in final: return 'RECHECK', float(reg['receipt_value'])
     if (reg.get('status') or '') != (rec['status'] or ''): return 'STATUS', float(reg['receipt_value'])
     return 'SAME', float(reg['receipt_value'])
 
-NEEDS_READ = {'NEW', 'EDITED', 'REAPPEARED', 'BACKFILL'}   # BACKFILL = --reconcile: known receipt whose lines are missing from the ledger
+NEEDS_READ = {'NEW', 'EDITED', 'REAPPEARED', 'BACKFILL', 'RECHECK'}   # BACKFILL = --reconcile: known receipt whose lines are missing from the ledger
 
 
 # ═════════════════════════════ the run ═════════════════════════════
@@ -453,10 +503,11 @@ def investigate(smc, items_todo, ctx):
         except FetchFailed: raise
         except Exception as e:
             d = None; ctx.log(f'   receipt {rid}: {e}')
-        if d is None or not d['items']:
-            ctx.errors.append({'receipt_id': rid, 'decree_number': decree, 'why': 'no items read' if d else 'page not readable'})
-            continue
+        if d is None:
+            ctx.errors.append({'receipt_id': rid, 'decree_number': decree, 'why': 'page not readable'}); continue
         pid = d['patient_id'] or meta.get('patient_id') or ''
+        if not d['items']:        # a readable receipt that simply has no item rows yet: remembered (items 0), not an error, retried when its total changes
+            info[rid] = {'patient_id': pid, 'items': 0, 'sum': 0.0, 'note': 'receipt page has no item rows'}; continue
         s = round(sum(i['Price'] for i in d['items']), 2); note = ''
         if d['decree'] and d['decree'] != decree: note = f"page says decree {d['decree']}"
         elif abs(s - rec['value']) > 0.05: note = f"items sum {s:,.2f} != list value {rec['value']:,.2f}"
@@ -522,7 +573,7 @@ def decide_chunk(ctx, smc, store, reg, chunk):
     if not lists: return {}, {}, {}, [], []
     metas = dict(chunk)
     regrows = {r['receipt_id']: r for r in reg.receipts_of_decrees(list(lists))}
-    rids_seen = {r['receipt_id'] for lst in lists.values() for r in lst}
+    rids_seen = {r['receipt_id'] for lst in lists.values() for r in lst if (r['status'] or '') not in ctx.final or r['receipt_id'] in regrows}   # approved receipts: never looked up
     unknown = [rid for rid in rids_seen if rid not in regrows]
     ledger = stored_lines(store, rids_seen if ctx.reconcile else unknown)       # --reconcile checks the ledger for EVERY listed receipt
     todo, plan = [], []
@@ -530,7 +581,8 @@ def decide_chunk(ctx, smc, store, reg, chunk):
         meta = dict(metas[decree])
         for rec in lst:
             rid = rec['receipt_id']
-            action, old = decide(rec, regrows.get(rid), ledger.get(rid), ctx.tol)
+            action, old = decide(rec, regrows.get(rid), ledger.get(rid), ctx.tol, ctx.final, rid in ctx.recheck)
+            if action == 'FINAL': ctx.count['FINAL'] = ctx.count.get('FINAL', 0) + 1; continue          # approved: out of scope, nothing to compare or read
             if ctx.reconcile and action in ('SAME', 'STATUS'):                  # known receipt: does the ledger really hold it?
                 act = [v[3] for v in (ledger.get(rid) or {}).values() if not v[2]]
                 if not act: action = 'BACKFILL'
@@ -566,6 +618,7 @@ def process_chunk(ctx, smc, store, reg, chunk):
             ctx.aud.append(audit.action(rid, 'removed', decree=decree, lines=stt.get('lines', 0), units=stt.get('units'), before=old, note='gone from the decree receipt list'))
         elif action in NEEDS_READ and rid in info:
             i = info[rid]
+            if action in ('EDITED', 'RECHECK') and not any(per.get(rid, [0, 0, 0])): continue      # read again but nothing differs (e.g. the other site saved it first): no audit row
             if action in ('NEW', 'BACKFILL', 'REAPPEARED'):
                 late_entry = (rec.get('registered_at') or '9999')[:10] < recent_from
                 kind = 'backfill' if (action == 'BACKFILL' or (ctx.reconcile and late_entry)) else 'new'
@@ -579,7 +632,7 @@ def process_chunk(ctx, smc, store, reg, chunk):
     for decree, meta, rec, action, old in plan:
         rid = rec['receipt_id']; prev = regrows.get(rid); n = per.get(rid, [0, 0, 0])
         if action == 'REMOVED':
-            rrows.append({'receipt_id': rid, 'decree_number': decree, 'removed_at': today, 'last_seen': today})
+            rrows.append({'receipt_id': rid, 'decree_number': decree, 'removed_at': today, 'last_seen': today, 'source_site': ctx.site})
             events.append(ev(ctx, rid, decree, prev.get('patient_id'), 'REMOVED', old, None, prev.get('status'), None, n, 'gone from the decree receipt list')); continue
         if action in NEEDS_READ and rid not in info: continue            # read failed: stays unknown, retried next run
         i = info.get(rid)
@@ -594,9 +647,10 @@ def process_chunk(ctx, smc, store, reg, chunk):
         if action == 'SEEDED':      # lines already in the ledger (old exports): remember them as "investigated", no page read
             row.update(items_count=sum(1 for v in ledger.get(rid, {}).values() if not v[2]), items_value=old, investigations=0,
                        note='already in the ledger (old exports); total matched')
-        if action != 'SAME':
-            events.append(ev(ctx, rid, decree, row['patient_id'], 'NEW' if action == 'BACKFILL' else action, old, rec['value'], (prev or {}).get('status'), rec['status'], n,
-                             'backfill: missing from the ledger' if action == 'BACKFILL' else None))
+        noop = action in ('EDITED', 'RECHECK') and not any(n)
+        if action != 'SAME' and not noop and not (action == 'RECHECK' and not any(n)):
+            events.append(ev(ctx, rid, decree, row['patient_id'], 'NEW' if action == 'BACKFILL' else ('EDITED' if action == 'RECHECK' else action), old, rec['value'], (prev or {}).get('status'), rec['status'], n,
+                             'backfill: missing from the ledger' if action == 'BACKFILL' else ('dispensing dates / notes edited, total unchanged' if action == 'RECHECK' else None)))
         rrows.append(row)
     reg.upsert_receipts(rrows); reg.add_events(events)
     bad = {e['decree_number'] for e in ctx.errors[err0:]}          # a decree with an unread receipt must be looked at again next run
@@ -617,12 +671,22 @@ def flush_actions(ctx, store):
     ctx.aud_flushed = len(ctx.aud)
 
 def ev(ctx, rid, decree, pid, event, old, new, old_s, new_s, n, note):
-    return {'run_id': ctx.run_id, 'receipt_id': rid, 'decree_number': decree, 'patient_id': pid, 'event': event, 'old_value': old, 'new_value': new,
+    return {'run_id': ctx.run_id, 'source_site': ctx.site, 'receipt_id': rid, 'decree_number': decree, 'patient_id': pid, 'event': event, 'old_value': old, 'new_value': new,
             'old_status': old_s, 'new_status': new_s, 'lines_new': n[0], 'lines_changed': n[1], 'lines_removed': n[2], 'note': note}
 
 def scan_cards(smc, a, ctx):
     """-> {decree: {'patient_id', 'card', 'sig', ...}} from every requested dashboard card."""
     out = {}
+    found = smc.discover_cards(a.date_from, a.date_to) if a.discover else {}
+    if found:
+        ctx.log('dashboard cards with receipts: ' + ', '.join(f'{k}={v}' for k, v in sorted(found.items())))
+        wanted = [c for c in a.cards if found.get(c, 0) > 0]
+        extra = [f for f, n in sorted(found.items()) if n > 0 and CARD_RE.match(f) and f not in a.cards]
+        skipped0 = [c for c in a.cards if c not in wanted]
+        if skipped0: ctx.log(f'   cards at zero (nothing to read): {", ".join(skipped0)}')
+        if extra: ctx.log(f'   additional cards that now hold receipts and are followed: {", ".join(extra)}')
+        a.cards = wanted + extra; ctx.cards_used = list(a.cards)
+    elif a.discover: ctx.log('   WARNING: dashboard cards could not be discovered - following the configured cards only')
     for flag in a.cards:
         summ = smc.card_summary(flag, a.date_from, a.date_to)
         rows, total = smc.card_rows(flag, a.date_from, a.date_to)
@@ -648,8 +712,8 @@ def credentials(site):
 def site_settings(site):
     if site == 'old':
         base = os.environ.get('SMC_OLD_BASE_URL') or os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT)
-        return base, os.environ.get('SMC_OLD_HOSPITAL_ID') or os.environ.get('SMC_HOSPITAL_ID', '102233'), os.environ.get('SMC_OLD_HOSPITAL_TYPES') or os.environ.get('SMC_HOSPITAL_TYPES', '1')
-    return os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT), os.environ.get('SMC_HOSPITAL_ID', '102233'), os.environ.get('SMC_HOSPITAL_TYPES', '1')
+        return base, os.environ.get('SMC_OLD_HOSPITAL_ID') or SITE_DEFAULTS['old'][0], os.environ.get('SMC_OLD_HOSPITAL_TYPES') or SITE_DEFAULTS['old'][1]
+    return os.environ.get('SMC_BASE_URL', BASE_URL_DEFAULT), os.environ.get('SMC_HOSPITAL_ID', SITE_DEFAULTS['new'][0]), os.environ.get('SMC_HOSPITAL_TYPES', SITE_DEFAULTS['new'][1])
 
 def new_ctx(a, run_id=None):
     ctx = Ctx()
@@ -662,6 +726,7 @@ def new_ctx(a, run_id=None):
     ctx.v_new = ctx.v_changed = ctx.v_removed = ctx.late_value = ctx.no_date_value = 0.0; ctx.no_date = 0
     ctx.log = lambda s: print(s, flush=True)
     ctx.fatal = None; ctx.cards_used = []
+    ctx.recheck = set(); ctx.final = set(a.final_statuses); ctx.bad = []
     return ctx
 
 def connect(a, ctx):
@@ -688,6 +753,18 @@ def select_decrees(a, ctx, smc, reg):
         s = ds.get(d)
         if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped.append(d); continue
         todo.append((d, cards[d]))
+    if a.reread_max > 0:                                                  # editable receipts not read for a while: their decree is checked even if its card row is unchanged
+        before = (ctx.today - dt.timedelta(days=a.reread_days)).isoformat()
+        stale = reg.stale_receipts(set(a.final_statuses), before, a.reread_max)
+        ctx.recheck = {r['receipt_id'] for r in stale}
+        stale_dec = {r['decree_number'] for r in stale}
+        have = {d for d, _ in todo}
+        for d in decrees:
+            if d in stale_dec and d not in have: todo.append((d, cards[d])); have.add(d); skipped = [x for x in skipped if x != d]
+        for r in stale:
+            d = r['decree_number']
+            if d not in have: todo.append((d, {'patient_id': r.get('patient_id'), 'card': None, 'sig': None})); have.add(d); decrees.append(d)
+        ctx.log(f'{len(ctx.recheck)} editable receipts not read for {a.reread_days}+ days are re-read in {len(stale_dec)} decrees (cap {a.reread_max})')
     ctx.log(f'{len(decrees)} decrees on the cards: {len(skipped)} unchanged since the last look (skipped), {len(todo)} to check')
     return decrees, todo, skipped
 
@@ -755,7 +832,7 @@ def run_plan(a, ctx, smc, store, reg, t0):
     batches = make_batches(work, a.per_batch, a.max_batches)
     doc = {'site': a.site, 'run_id': ctx.run_id, 'status': status, 'error': err, 't_start': t0, 'cards': list(a.cards), 'reconcile': bool(a.reconcile),
            'batches': batches, 'dash': ctx.dash, 'card_info': ctx.card_info, 'skipped': skipped, 'count': ctx.count, 'errors': ctx.errors[:50],
-           'decrees_with_work': len(work), 'decrees_all_matching': clean_n}
+           'decrees_with_work': len(work), 'decrees_all_matching': clean_n, 'recheck': sorted(ctx.recheck)}
     path = a.plan_out or f'plan_{a.site}.json'
     with open(path, 'w', encoding='utf-8') as fh: json.dump(doc, fh, ensure_ascii=False)
     emit_outputs(a.site, count=len(batches), matrix=json.dumps([{'idx': i, 'name': f'batch-{i + 1}'} for i in range(len(batches))]), plan='true')
@@ -820,7 +897,7 @@ def run(a, smc=None, store=None, reg=None):
     plan = None
     if a.phase == 'work':
         with open(a.plan, encoding='utf-8') as fh: plan = json.load(fh)
-        ctx.run_id = plan['run_id']
+        ctx.run_id = plan['run_id']; ctx.recheck = set(plan.get('recheck') or [])
     if smc is None: smc = connect(a, ctx)
     if ctx.fatal:
         ctx.log('FATAL: ' + ctx.fatal)
@@ -856,9 +933,19 @@ def verify(ctx, store, reg, skipped_ds):
         for r in reg.receipts_of_decrees(skipped_ds):
             if not r.get('removed_at') and r.get('receipt_value') is not None and r['receipt_id'] not in dash:
                 dash[r['receipt_id']] = {'card': r.get('card') or '?', 'decree': r['decree_number'], 'total': float(r['receipt_value'])}
-    cards, verified, diff = audit.verify_cards(dash, ledger_view(store, list(dash)))
+    led = ledger_view(store, list(dash))
+    cards, verified, diff = audit.verify_cards(dash, led)
+    ctx.bad = [rid for rid, d in dash.items() if not (led.get(rid) or {}).get('lines') or abs(float(d['total']) - float(led[rid]['value'])) > audit.TOL_RECEIPT]
     cards['_dash'] = ctx.card_info                                      # figures printed by the dashboard itself (rows, footer total, invoices, cost)
     return cards, verified, diff
+
+def self_heal(ctx, reg):
+    """receipts whose ledger total still differs from the dashboard are made 'unknown' in the registry, so the NEXT run reads them again (verification alone only reported them)"""
+    if not ctx.bad or not ctx.write: return
+    try:
+        reg.reset_receipts(ctx.bad[:3000]); reg.commit()
+        ctx.log(f'SELF-HEAL [{ctx.site}]: {len(ctx.bad)} receipt(s) do not match the dashboard - queued to be read again on the next run')
+    except Exception as e: ctx.log(f'WARNING: self-heal could not run ({str(e)[:150]})')
 
 def record_run(store, entry):
     if store.name == 'local': store.write_log(entry)
@@ -889,6 +976,7 @@ def record_entry(a, ctx, store, aud, status, err, cards, verified, diff, t0):
                             reconcile=ctx.reconcile, duration_s=time.time() - t0, status=status, error=err, late_days=ctx.late_days,
                             source=f'SMC dashboard ({ctx.site}): ' + ','.join(ctx.cards_used),
                             note=(a.note + ' | ' if a.note else '') + 'receipts: ' + ', '.join(f'{k} {v}' for k, v in sorted(c.items())) + (f' | errors {len(ctx.errors)}' if ctx.errors else ''))
+    entry['lines_removed'] = max(entry['lines_removed'], int(ctx.n_removed))
     entry.update(late_lines=ctx.late, late_value=round(ctx.late_value, 2), by_month=ctx.by_month,
                  min_new_date=min(ctx.new_dates) if ctx.new_dates else None, max_new_date=max(ctx.new_dates) if ctx.new_dates else None)
     try:
@@ -922,6 +1010,7 @@ def finish(a, ctx, store, reg, smc, t0, n_decrees, skipped_ds, status, err):
             cards, verified, diff = verify(ctx, store, reg, skipped_ds)
             ctx.log(f"VERIFY [{a.site}]: dashboard vs ledger -> {'MATCH' if verified else 'MISMATCH'} (Σ|diff| {diff:,.2f}) " +
                     ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
+            self_heal(ctx, reg)
         except Exception as e:
             ctx.log(f'WARNING: verification could not run ({str(e)[:150]})'); cards = verified = diff = None
     write_summary(ctx, f'SF receipts sync — {mode}', status, verified, diff)
@@ -964,6 +1053,7 @@ def run_finalize(a, store, reg, t0):
         cards, verified, diff = verify(ctx, store, reg, plan['skipped'])
         ctx.log(f"VERIFY [{a.site}]: dashboard vs ledger -> {'MATCH' if verified else 'MISMATCH'} (Σ|diff| {diff:,.2f}) " +
                 ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
+        self_heal(ctx, reg)
     except Exception as e:
         ctx.log(f'WARNING: verification could not run ({str(e)[:150]})')
     ctx.t_note = None
@@ -992,8 +1082,8 @@ def parse_args(argv=None):
     ap.add_argument('--login-attempts', type=int, default=6, help='login tries; a refused login is retried after 10-20 s')
     ap.add_argument('--reconcile', action='store_true', help='follow EVERY dashboard tab, re-check every decree, and add receipts missing from the loaded data (action "backfill")')
     ap.add_argument('--backfill-days', type=int, default=14, help='with --reconcile: a NEW receipt registered earlier than this many days ago is logged as "backfill" (absent from the loaded data)')
-    ap.add_argument('--cards', default='P,R01', help='dashboard card flags to follow (P pending, R01 returned, A02/A0 under review ...)')
-    ap.add_argument('--date-from', default=None, type=lambda s: dt.date.fromisoformat(s), help='default: 2026-01-15 for the new site, 2020-01-01 for the old one')
+    ap.add_argument('--cards', default=DEFAULT_CARDS, help='dashboard card flags to follow (P pending, R01 returned, A02/A0 under review ...)')
+    ap.add_argument('--date-from', default=None, type=lambda s: dt.date.fromisoformat(s), help='default: 2026-01-09 for the new site, 0001-11-09 (= all) for the old one')
     ap.add_argument('--date-to', default=None, type=lambda s: dt.date.fromisoformat(s), help='default: tomorrow')
     ap.add_argument('--store', choices=['supabase', 'local'], default='supabase')
     ap.add_argument('--state-dir', default='sf_state')
@@ -1001,6 +1091,9 @@ def parse_args(argv=None):
     ap.add_argument('--plan-only', action='store_true', help='only scan the cards + receipt lists and say what would be read')
     ap.add_argument('--deep', action='store_true', help='check every decree even if its card row is unchanged')
     ap.add_argument('--deep-days', type=int, default=7, help='a decree is re-checked at least this often even when unchanged')
+    ap.add_argument('--no-discover', dest='discover', action='store_false', help='do not read the dashboard counts; follow exactly --cards')
+    ap.add_argument('--reread-days', type=int, default=5, help='an editable receipt (not approved) whose total is unchanged is still re-read after this many days (date / notes edits)')
+    ap.add_argument('--reread-max', type=int, default=300, help='at most this many such re-reads per run and site (0 = off)')
     ap.add_argument('--no-departed', action='store_true', help='do not follow receipts that left the cards')
     ap.add_argument('--max-departed', type=int, default=200)
     ap.add_argument('--final-statuses', default='M1', type=lambda s: [x.strip() for x in s.split(',') if x.strip()])
