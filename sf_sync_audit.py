@@ -37,6 +37,11 @@ import argparse, json, os, sys, time, datetime as dt
 TOL_RECEIPT = float(os.environ.get('SF_VERIFY_TOL', '0.5'))     # EGP per receipt: dashboard total vs ledger total
 ACTIONS = ('new', 'changed', 'removed', 'backfill')
 CHUNK = 300                                                     # receipt ids per RPC call
+# The dashboard is edited by people WHILE a run reads it (8 parallel sessions over ~8 minutes), so a handful of receipts can differ at the moment of the check; the
+# self-heal re-reads them next run. A site is only called unhealthy when the difference is more than that or does not go away.
+TOL_RECEIPTS = int(os.environ.get('SF_HEALTH_MAX_RECEIPTS', '25'))   # receipts differing (missing + mismatched) that are still only a warning
+TOL_MISSING = int(os.environ.get('SF_HEALTH_MAX_MISSING', '5'))      # of them, receipts that are absent from the ledger altogether
+PERSIST_RUNS = int(os.environ.get('SF_HEALTH_PERSIST_RUNS', '3'))    # this many unverified runs in a row = not transient any more
 
 
 # ───────────────────────────── REST client ─────────────────────────────
@@ -149,8 +154,16 @@ def record(cli, entry, actions):
     for i in range(0, len(rows), 500): cli.post('audit_sf_ingest_actions', rows[i:i + 500])
     return len(rows)
 
-def check_recent(runs, sites, max_age_hours, now=None):
-    """pure: runs = audit_sf_ingest_log rows (newest first) -> list of problem strings (empty = healthy)"""
+def _gap(r):
+    """(missing, mismatched) receipts of a run's verification, or None when the run did not store the per-card figures"""
+    cards = r.get('cards')
+    if not isinstance(cards, dict): return None
+    c = [v for k, v in cards.items() if not str(k).startswith('_') and isinstance(v, dict)]
+    return sum(int(v.get('missing') or 0) for v in c), sum(int(v.get('mismatched') or 0) for v in c)
+
+def check_recent(runs, sites, max_age_hours, now=None, warnings=None):
+    """pure: runs = audit_sf_ingest_log rows (newest first) -> list of problem strings (empty = healthy).
+    A small, passing difference between dashboard and ledger is appended to `warnings` (if given) instead of being a problem."""
     now = now or dt.datetime.now(dt.timezone.utc); problems = []
     for site in sites:
         mine = [r for r in runs if (r.get('site') or 'new') == site and r.get('mode') != 'initial']
@@ -159,7 +172,14 @@ def check_recent(runs, sites, max_age_hours, now=None):
         age = (now - at).total_seconds() / 3600
         if age > max_age_hours: problems.append(f'[{site}] last run is {age:.0f} h old (limit {max_age_hours:g} h)')
         if r.get('status') == 'failed': problems.append(f"[{site}] last run FAILED: {r.get('error') or ''}")
-        if r.get('verified') is False: problems.append(f"[{site}] dashboard ≠ ledger after the run (Σ difference {r.get('verify_diff')})")
+        if r.get('verified') is False:
+            g = _gap(r); recent = mine[:PERSIST_RUNS]
+            persistent = len(recent) >= PERSIST_RUNS and all(x.get('verified') is False for x in recent)
+            if g is not None and not persistent and g[0] <= TOL_MISSING and sum(g) <= TOL_RECEIPTS:
+                if warnings is not None: warnings.append(f"[{site}] {sum(g)} receipt(s) differ from the dashboard ({g[0]} missing, {g[1]} total differs; Σ {r.get('verify_diff')}) - edited while the run was reading, re-read on the next run")
+            else:
+                why = (f' - {sum(g)} receipts ({g[0]} missing, {g[1]} total differs)' if g is not None else '') + (f', unverified for {PERSIST_RUNS} runs in a row' if persistent else '')
+                problems.append(f"[{site}] dashboard ≠ ledger after the run (Σ difference {r.get('verify_diff')}{why})")
     return problems
 
 def main():
@@ -167,12 +187,13 @@ def main():
     ap.add_argument('--check', action='store_true', required=True); ap.add_argument('--sites', default='new,old')
     ap.add_argument('--max-age-hours', type=float, default=30)
     a = ap.parse_args(); cli = Client()
-    runs = cli.get('audit_sf_ingest_log?select=run_id,run_at,site,mode,status,error,verified,verify_diff&order=run_at.desc&limit=40')
-    problems = check_recent(runs, [s.strip() for s in a.sites.split(',') if s.strip()], a.max_age_hours)
+    runs = cli.get('audit_sf_ingest_log?select=run_id,run_at,site,mode,status,error,verified,verify_diff&order=run_at.desc&limit=40'.replace('verify_diff&', 'verify_diff,cards&'))
+    warns = []; problems = check_recent(runs, [s.strip() for s in a.sites.split(',') if s.strip()], a.max_age_hours, warnings=warns)
     summ = os.environ.get('GITHUB_STEP_SUMMARY')
     if summ:
         with open(summ, 'a', encoding='utf-8') as fh:
-            fh.write('### Receipts sync health\n' + ('\n'.join(f'- ❌ {p}' for p in problems) if problems else '- ✅ every site ran, nothing failed, dashboard = ledger') + '\n')
+            fh.write('### Receipts sync health\n' + ('\n'.join(f'- ❌ {p}' for p in problems) if problems else '- ✅ every site ran and nothing failed' + (', dashboard = ledger' if not warns else '')) + '\n' + ''.join(f'- ⚠️ {w}\n' for w in warns))
+    for w in warns: print('WARNING:', w)
     for p in problems: print('PROBLEM:', p)
     if problems: sys.exit(1)
     print('OK — every site ran recently, nothing failed, dashboard = ledger.')
