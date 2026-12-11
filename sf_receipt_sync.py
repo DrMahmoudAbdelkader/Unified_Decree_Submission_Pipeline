@@ -961,7 +961,8 @@ def write_result(a, ctx, smc, t0, n_decrees, status, err):
            'v_new': ctx.v_new, 'v_changed': ctx.v_changed, 'v_removed': ctx.v_removed, 'late': ctx.late, 'late_value': ctx.late_value,
            'no_date': ctx.no_date, 'no_date_value': ctx.no_date_value, 'by_month': ctx.by_month,
            'min_new_date': min(ctx.new_dates) if ctx.new_dates else None, 'max_new_date': max(ctx.new_dates) if ctx.new_dates else None,
-           'errors': ctx.errors[:50], 'seconds': round(time.time() - t0, 1)}
+           'errors': ctx.errors[:50], 'seconds': round(time.time() - t0, 1),
+           'dash': ctx.dash}              # receipt totals as listed by the dashboard WHEN THIS WORKER READ THEM (minutes after the plan): the final check compares against these
     path = a.result or f'result_{ctx.site}_{a.batch}.json'
     with open(path, 'w', encoding='utf-8') as fh: json.dump(res, fh, ensure_ascii=False)
     ctx.log('\n' + '=' * 70)
@@ -1029,8 +1030,13 @@ def verify(ctx, store, reg, skipped_ds):
     led = ledger_view(store, list(dash))
     cards, verified, diff = audit.verify_cards(dash, led)
     ctx.bad = [rid for rid, d in dash.items() if not (led.get(rid) or {}).get('lines') or abs(float(d['total']) - float(led[rid]['value'])) > audit.TOL_RECEIPT]
+    ctx.bad_detail = [(rid, dash[rid].get('card'), dash[rid].get('decree'), float(dash[rid]['total']), (float(led[rid]['value']) if (led.get(rid) or {}).get('lines') else None)) for rid in ctx.bad]
     cards['_dash'] = ctx.card_info                                      # figures printed by the dashboard itself (rows, footer total, invoices, cost)
     return cards, verified, diff
+
+def log_bad(ctx):
+    for rid, card, dec, d, l in sorted(getattr(ctx, 'bad_detail', []), key=lambda x: -abs(x[3] - (x[4] or 0)))[:20]:
+        ctx.log(f"   differs: receipt {rid} (decree {dec}, card {card}): dashboard {d:,.2f} | ledger " + (f'{l:,.2f} (Δ {l - d:+,.2f})' if l is not None else 'no lines'))
 
 def self_heal(ctx, reg):
     """receipts whose ledger total still differs from the dashboard are made 'unknown' in the registry, so the NEXT run reads them again (verification alone only reported them)"""
@@ -1109,7 +1115,7 @@ def finish(a, ctx, store, reg, smc, t0, n_decrees, skipped_ds, status, err):
             cards, verified, diff = verify(ctx, store, reg, skipped_ds)
             ctx.log(f"VERIFY [{a.site}]: dashboard vs ledger -> {'MATCH' if verified else 'MISMATCH'} (Σ|diff| {diff:,.2f}) " +
                     ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
-            self_heal(ctx, reg)
+            log_bad(ctx); self_heal(ctx, reg)
         except Exception as e:
             ctx.log(f'WARNING: verification could not run ({str(e)[:150]})'); cards = verified = diff = None
     write_summary(ctx, f'SF receipts sync — {mode}', status, verified, diff)
@@ -1131,6 +1137,7 @@ def run_finalize(a, store, reg, t0):
         with open(f, encoding='utf-8') as fh: res.append(json.load(fh))
     ctx.errors = list(plan['errors'])
     write_snapshot(store, plan.get('snapshot'), ctx, a.state_dir)
+    for r in res: ctx.dash.update(r.get('dash') or {})       # a receipt edited between the plan and its worker's read is compared with the newer total, not the plan's
     for r in res:
         ctx.n_new += r['n_new']; ctx.n_changed += r['n_changed']; ctx.n_removed += r['n_removed']; ctx.n_source += r['n_source']
         ctx.v_new += r['v_new']; ctx.v_changed += r['v_changed']; ctx.v_removed += r['v_removed']; ctx.late += r['late']; ctx.late_value += r['late_value']
@@ -1153,7 +1160,7 @@ def run_finalize(a, store, reg, t0):
         cards, verified, diff = verify(ctx, store, reg, plan['skipped'])
         ctx.log(f"VERIFY [{a.site}]: dashboard vs ledger -> {'MATCH' if verified else 'MISMATCH'} (Σ|diff| {diff:,.2f}) " +
                 ' | '.join(f"{k}: dash {v['dash_receipts']} / ledger {v['ledger_receipts']} (missing {v['missing']}, differs {v['mismatched']})" for k, v in cards.items() if not k.startswith('_')))
-        self_heal(ctx, reg)
+        log_bad(ctx); self_heal(ctx, reg)
     except Exception as e:
         ctx.log(f'WARNING: verification could not run ({str(e)[:150]})')
     ctx.t_note = None
