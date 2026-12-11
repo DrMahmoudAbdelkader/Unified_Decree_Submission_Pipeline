@@ -149,6 +149,17 @@ def parse_dashboard_cards(html):
         if m and n is not None: out[m.group(1)] = int(n)
     return out
 
+def parse_dashboard_figures(html):
+    """Dashboard page -> the headline figures printed on it (same labels the module's bookmarklet reads):
+    {'total_invoices', 'paid_count', 'paid_value', 'unpaid_count', 'unpaid_value'}; a figure that is not on the page is None."""
+    text = re.sub(r'\s+', ' ', nd(BeautifulSoup(html, 'html.parser').get_text(' '))).replace('٬', ',').replace('٫', '.')
+    def g(label):
+        m = re.search(label + r'\s*([\d,]+(?:\.\d+)?)', text)
+        return float(m.group(1).replace(',', '')) if m else None
+    cnt = lambda v: None if v is None else int(v)
+    return {'total_invoices': cnt(g('إجمالي عدد فواتير الجهة')), 'paid_count': cnt(g('عدد الفواتير المسددة')), 'paid_value': g('إجمالي قيمة الفواتير المسددة'),
+            'unpaid_count': cnt(g('عدد الفواتير الغير مسددة')), 'unpaid_value': g('إجمالي قيمة الفواتير الغير مسددة')}
+
 def parse_receipts_list(html):
     """POST GetHospitalDecreeReceipts -> list of receipts of the decree, or None when the table is missing
     (login page / error page: NEVER treat that as 'no receipts')."""
@@ -231,7 +242,7 @@ class SMC:
         self.http.headers.update({'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                                   'X-Requested-With': 'XMLHttpRequest', 'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
                                   'Referer': f'{self.base}/smc/Home/Index', 'Origin': self.base})
-        self.relogins = 0; self.requests_made = 0
+        self.relogins = 0; self.requests_made = 0; self.dash_figures = {}
 
     def login(self):
         r = self.http.get(f'{self.base}/smc/Home/Index', timeout=30)
@@ -298,7 +309,9 @@ class SMC:
             data = {'dateFrom': d_from.isoformat(), 'dateTo': d_to.isoformat(), 'HospitalTypes': self.htype, 'HospitalName': '', 'HospitalID': self.hid}
             if tok and tok.get('value'): data['__RequestVerificationToken'] = tok['value']
             r = self.request('POST', '/smc/Decrees/Dashboard', data=data, headers={'Referer': f'{self.base}/smc/Decrees/Dashboard'})
-            return parse_dashboard_cards(r.text) if r.status_code == 200 else {}
+            if r.status_code != 200: return {}
+            self.dash_figures = parse_dashboard_figures(r.text)
+            return parse_dashboard_cards(r.text)
         except FetchFailed: raise
         except Exception: return {}
 
@@ -347,9 +360,10 @@ class LocalRegistry:
         for r in rids:
             x = self.receipts.get(f'{self.site}|{r}')
             if x: x['receipt_value'] = None; x['items_count'] = None
-    def stale_receipts(self, final_statuses, before, limit):
+    def stale_receipts(self, final_statuses, before, limit, prone=None):
+        """prone: None = every editable receipt | True = only returned ones (status R*) | False = only the others"""
         c = [r for r in self.receipts.values() if (r.get('source_site') or 'new') == self.site and not r.get('removed_at') and (r.get('status') or '') not in final_statuses
-             and str(r.get('last_investigated') or '') < before]
+             and str(r.get('last_investigated') or '') < before and (prone is None or str(r.get('status') or '').startswith('R') == prone)]
         return sorted(c, key=lambda r: str(r.get('last_investigated') or ''))[:limit]
     def add_events(self, rows): self.events += rows
     def open_receipts(self, exclude_decrees, final_statuses, limit):
@@ -403,9 +417,11 @@ class SupabaseRegistry:
         for c in chunks([str(r) for r in rids], 80):
             self.s._req('PATCH', f'audit_sf_receipts?source_site=eq.{self.site}&receipt_id=in.(' + ','.join(c) + ')', data=json.dumps({'receipt_value': None, 'items_count': None}),
                         headers={'Prefer': 'return=minimal'})
-    def stale_receipts(self, final_statuses, before, limit):
+    def stale_receipts(self, final_statuses, before, limit, prone=None):
+        """prone: None = every editable receipt | True = only returned ones (status R*) | False = only the others"""
         fin = ','.join(f'"{x}"' for x in sorted(final_statuses)) or '""'
-        return self.s._req('GET', f'audit_sf_receipts?select=receipt_id,decree_number,patient_id&removed_at=is.null&source_site=eq.{self.site}&status=not.in.({fin})'
+        flt = '' if prone is None else ('&status=like.R*' if prone else '&status=not.like.R*')
+        return self.s._req('GET', f'audit_sf_receipts?select=receipt_id,decree_number,patient_id,status&removed_at=is.null&source_site=eq.{self.site}&status=not.in.({fin}){flt}'
                                   f'&or=(last_investigated.is.null,last_investigated.lt.{before})&order=last_investigated.asc.nullsfirst&limit={limit}').json()
     def add_events(self, rows):
         for c in chunks(rows, 500):
@@ -462,6 +478,74 @@ def update_meta(store, patch):
     val = {**((cur[0]['value'] if cur else None) or {}), **patch}
     store._req('POST', 'audit_settings?on_conflict=key', data=json.dumps([{'key': 'sf_ledger', 'value': val}]),
                headers={'Prefer': 'resolution=merge-duplicates,return=minimal'})
+
+
+def ledger_totals(store):
+    """(value, active lines) of the line ledger as it is NOW - what the module's banner prints. value = sum of audit_sf_service_daily, lines = active lines (piece 0).
+    Either may be None when it can not be read (the banner then keeps its old figure)."""
+    try:
+        if store.name == 'local':
+            z = store.lines[(store.lines.piece_no == 0) & store.lines.removed_at.isna()]
+            return round(float(z.line_value.astype(float).sum()), 2), int(len(z))
+        total, off = 0.0, 0
+        while True:
+            rows = store._req('GET', f'audit_sf_service_daily?select=value&order=service_date.asc,cat.asc&limit=1000&offset={off}').json()
+            total += sum(_nz(r.get('value')) for r in rows)
+            if len(rows) < 1000: break
+            off += 1000
+        r = store._req('GET', 'audit_sf_service_lines?select=line_key&piece_no=eq.0&removed_at=is.null&limit=1', headers={'Prefer': 'count=exact'})
+        m = re.search(r'/(\d+)\s*$', r.headers.get('Content-Range') or '')
+        return round(total, 2), (int(m.group(1)) if m else None)
+    except Exception:
+        return None, None
+
+SNAP_FLAG_RE = re.compile(r'^(P|PAID|R\d+|A\d+)$')
+
+def collect_snapshot(smc, a, ctx):
+    """The dashboard's own figures of this site, in the shape of audit_smc_snapshots (what the module's bookmarklet / HAR upload used to store by hand):
+    one value per card (the DashboardDrillDown summary page) + the paid / unpaid / total figures printed on the dashboard.
+    A snapshot with a missing figure would make the module's cumulative total too low, so then NOTHING is written (the previous snapshot stays)."""
+    found = {k: v for k, v in (ctx.found or {}).items() if v > 0 and SNAP_FLAG_RE.match(k)}
+    if not found: ctx.log('SNAPSHOT: the dashboard cards could not be read - no snapshot today'); return None
+    stages, missing = {}, []
+    for flag, n in sorted(found.items()):
+        inf = ctx.card_info.get(flag) or {}
+        if inf.get('invoices') is not None and inf.get('cost') is not None: cnt, cost = inf['invoices'], inf['cost']
+        else:
+            summ = smc.card_summary(flag, a.date_from, a.date_to)
+            cnt, cost = (summ[0], summ[1]) if summ else (n, None)
+        if cost is None: missing.append(flag)
+        stages[flag] = {'count': int(cnt), 'value': round(float(cost), 2) if cost is not None else None}
+    fig = ctx.dash_figures or {}
+    if missing: ctx.log(f'SNAPSHOT: no value for card(s) {",".join(missing)} - no snapshot today (the module would under-count)'); return None
+    if fig.get('paid_value') is None: ctx.log('SNAPSHOT: the paid total could not be read from the dashboard page - no snapshot today'); return None
+    snap = {'snapshot_date': ctx.today.isoformat(), 'date_from': a.date_from.isoformat(), 'date_to': a.date_to.isoformat(), 'hospital_id': str(smc.hid), 'stages': stages,
+            'paid_count': fig.get('paid_count'), 'paid_value': fig.get('paid_value'), 'unpaid_count': fig.get('unpaid_count'), 'unpaid_value': fig.get('unpaid_value'),
+            'total_invoices': fig.get('total_invoices'), 'source': f'repo-{ctx.site}', 'note': f'daily sync {ctx.site} site, run {ctx.run_id}'}
+    ctx.log(f"SNAPSHOT [{ctx.site}] hospital {smc.hid}: " + ' | '.join(f"{k} {v['count']:,} = {v['value']:,.0f}" for k, v in stages.items()) +
+            f" | paid {fig.get('paid_value'):,.0f} | total invoices {fig.get('total_invoices')}")
+    return snap
+
+def snapshot_step(a, ctx, smc):
+    if not a.snapshot or a.plan_only: return
+    try: ctx.snapshot = collect_snapshot(smc, a, ctx)
+    except FetchFailed as e: ctx.log(f'SNAPSHOT: skipped ({e})')
+    except Exception as e: ctx.log(f'SNAPSHOT: skipped ({type(e).__name__}: {str(e)[:150]})')
+
+def write_snapshot(store, snap, ctx, state_dir='sf_state'):
+    """one row per (day, hospital): a second run on the same day replaces the first; the other site's row is never touched"""
+    if not snap: return
+    if not ctx.write: ctx.log('SNAPSHOT: dry run - not written'); return
+    try:
+        if store.name == 'local':
+            f = os.path.join(state_dir, 'snapshots.json'); os.makedirs(state_dir, exist_ok=True)
+            cur = json.load(open(f, encoding='utf-8')) if os.path.exists(f) else {}
+            cur[f"{snap['snapshot_date']}|{snap['hospital_id']}"] = snap; json.dump(cur, open(f, 'w', encoding='utf-8'), ensure_ascii=False)
+        else:
+            store._req('POST', 'audit_smc_snapshots?on_conflict=snapshot_date,hospital_id', data=json.dumps([snap]), headers={'Prefer': 'resolution=merge-duplicates,return=minimal'})
+        ctx.log(f"SNAPSHOT [{ctx.site}] saved for {snap['snapshot_date']} (hospital {snap['hospital_id']})")
+    except Exception as e:
+        ctx.log(f'WARNING: snapshot could not be saved ({str(e)[:200]})')
 
 
 # ═════════════════════════════ decisions (pure) ═════════════════════════════
@@ -678,6 +762,7 @@ def scan_cards(smc, a, ctx):
     """-> {decree: {'patient_id', 'card', 'sig', ...}} from every requested dashboard card."""
     out = {}
     found = smc.discover_cards(a.date_from, a.date_to) if a.discover else {}
+    ctx.found = dict(found); ctx.dash_figures = dict(getattr(smc, 'dash_figures', {}) or {})
     if found:
         ctx.log('dashboard cards with receipts: ' + ', '.join(f'{k}={v}' for k, v in sorted(found.items())))
         wanted = [c for c in a.cards if found.get(c, 0) > 0]
@@ -725,7 +810,7 @@ def new_ctx(a, run_id=None):
     ctx.n_new = ctx.n_changed = ctx.n_removed = ctx.n_source = ctx.late = 0
     ctx.v_new = ctx.v_changed = ctx.v_removed = ctx.late_value = ctx.no_date_value = 0.0; ctx.no_date = 0
     ctx.log = lambda s: print(s, flush=True)
-    ctx.fatal = None; ctx.cards_used = []
+    ctx.fatal = None; ctx.cards_used = []; ctx.found = {}; ctx.dash_figures = {}; ctx.snapshot = None
     ctx.recheck = set(); ctx.final = set(a.final_statuses); ctx.bad = []
     return ctx
 
@@ -753,9 +838,13 @@ def select_decrees(a, ctx, smc, reg):
         s = ds.get(d)
         if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped.append(d); continue
         todo.append((d, cards[d]))
-    if a.reread_max > 0:                                                  # editable receipts not read for a while: their decree is checked even if its card row is unchanged
+    if a.reread_max > 0 or a.reread_max_returned > 0:                    # editable receipts not read for a while: their decree is checked even if its card row is unchanged
+        fin = set(a.final_statuses)
         before = (ctx.today - dt.timedelta(days=a.reread_days)).isoformat()
-        stale = reg.stale_receipts(set(a.final_statuses), before, a.reread_max)
+        before_ret = (ctx.today - dt.timedelta(days=a.reread_days_returned)).isoformat()
+        stale = []
+        if a.reread_max_returned > 0: stale += reg.stale_receipts(fin, before_ret, a.reread_max_returned, prone=True)       # returned to the hospital: the receipts most likely to be corrected
+        if a.reread_max > 0: stale += reg.stale_receipts(fin, before, a.reread_max, prone=False)
         ctx.recheck = {r['receipt_id'] for r in stale}
         stale_dec = {r['decree_number'] for r in stale}
         have = {d for d, _ in todo}
@@ -764,7 +853,9 @@ def select_decrees(a, ctx, smc, reg):
         for r in stale:
             d = r['decree_number']
             if d not in have: todo.append((d, {'patient_id': r.get('patient_id'), 'card': None, 'sig': None})); have.add(d); decrees.append(d)
-        ctx.log(f'{len(ctx.recheck)} editable receipts not read for {a.reread_days}+ days are re-read in {len(stale_dec)} decrees (cap {a.reread_max})')
+        n_ret = sum(1 for r in stale if str(r.get('status') or '').startswith('R'))
+        ctx.log(f'{len(ctx.recheck)} editable receipts are re-read in {len(stale_dec)} decrees: {n_ret} returned (not read for {a.reread_days_returned}+ days, cap {a.reread_max_returned}) '
+                f'+ {len(ctx.recheck) - n_ret} others (not read for {a.reread_days}+ days, cap {a.reread_max})')
     ctx.log(f'{len(decrees)} decrees on the cards: {len(skipped)} unchanged since the last look (skipped), {len(todo)} to check')
     return decrees, todo, skipped
 
@@ -829,10 +920,11 @@ def run_plan(a, ctx, smc, store, reg, t0):
         status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
         ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
     if status == 'ok' and ctx.errors: status = 'partial'
+    if status != 'failed': snapshot_step(a, ctx, smc)
     batches = make_batches(work, a.per_batch, a.max_batches)
     doc = {'site': a.site, 'run_id': ctx.run_id, 'status': status, 'error': err, 't_start': t0, 'cards': list(a.cards), 'reconcile': bool(a.reconcile),
            'batches': batches, 'dash': ctx.dash, 'card_info': ctx.card_info, 'skipped': skipped, 'count': ctx.count, 'errors': ctx.errors[:50],
-           'decrees_with_work': len(work), 'decrees_all_matching': clean_n, 'recheck': sorted(ctx.recheck)}
+           'decrees_with_work': len(work), 'decrees_all_matching': clean_n, 'recheck': sorted(ctx.recheck), 'snapshot': ctx.snapshot}
     path = a.plan_out or f'plan_{a.site}.json'
     with open(path, 'w', encoding='utf-8') as fh: json.dump(doc, fh, ensure_ascii=False)
     emit_outputs(a.site, count=len(batches), matrix=json.dumps([{'idx': i, 'name': f'batch-{i + 1}'} for i in range(len(batches))]), plan='true')
@@ -924,6 +1016,7 @@ def run(a, smc=None, store=None, reg=None):
         status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
         ctx.errors.append({'receipt_id': '', 'decree_number': '', 'why': err})
     if status == 'ok' and ctx.errors: status = 'partial'
+    if status != 'failed': snapshot_step(a, ctx, smc)
     return finish(a, ctx, store, reg, smc, t0, len(todo), skipped_ds, status, err)
 
 def verify(ctx, store, reg, skipped_ds):
@@ -985,7 +1078,12 @@ def record_entry(a, ctx, store, aud, status, err, cards, verified, diff, t0):
             try: store.refresh_daily()
             except Exception as e: ctx.log(f'WARNING: refresh_sf_service_daily failed ({str(e)[:120]}); run  select refresh_sf_service_daily();  in the SQL editor')
         lr = {k: entry[k] for k in ('run_id', 'lines_new', 'lines_changed', 'lines_removed', 'value_new')}
-        update_meta(store, {'built_at': dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'mode': 'receipts', 'last_run': lr, f'last_run_{ctx.site}': {**lr, 'status': status, 'verified': verified}})
+        now = dt.datetime.now().strftime('%Y-%m-%dT%H:%M:%S'); patch = {'built_at': now, 'mode': 'receipts', 'last_run': lr, f'last_run_{ctx.site}': {**lr, 'status': status, 'verified': verified, 'at': now}}
+        tv, tl = ledger_totals(store)           # the banner used to keep the total of the last Excel push next to a fresh date
+        if tv is not None: patch['total'] = tv
+        if tl is not None: patch['lines'] = tl
+        if tv is not None or tl is not None: patch['totals_at'] = now
+        update_meta(store, patch)
         store.commit()
     except Exception as e:
         ctx.log(f'ERROR: could not write the run log ({str(e)[:200]})'); return 'failed'
@@ -1005,6 +1103,7 @@ def finish(a, ctx, store, reg, smc, t0, n_decrees, skipped_ds, status, err):
     if len(ctx.errors) > 15: ctx.log(f'   … and {len(ctx.errors) - 15} more')
     if a.report and ctx.actions: pd.DataFrame(ctx.actions).to_csv(a.report, index=False, encoding='utf-8-sig'); ctx.log(f'report written: {a.report}')
     cards = verified = diff = None
+    write_snapshot(store, ctx.snapshot, ctx, a.state_dir)
     if ctx.write and status != 'failed':
         try:
             cards, verified, diff = verify(ctx, store, reg, skipped_ds)
@@ -1031,6 +1130,7 @@ def run_finalize(a, store, reg, t0):
     for f in files:
         with open(f, encoding='utf-8') as fh: res.append(json.load(fh))
     ctx.errors = list(plan['errors'])
+    write_snapshot(store, plan.get('snapshot'), ctx, a.state_dir)
     for r in res:
         ctx.n_new += r['n_new']; ctx.n_changed += r['n_changed']; ctx.n_removed += r['n_removed']; ctx.n_source += r['n_source']
         ctx.v_new += r['v_new']; ctx.v_changed += r['v_changed']; ctx.v_removed += r['v_removed']; ctx.late += r['late']; ctx.late_value += r['late_value']
@@ -1094,6 +1194,9 @@ def parse_args(argv=None):
     ap.add_argument('--no-discover', dest='discover', action='store_false', help='do not read the dashboard counts; follow exactly --cards')
     ap.add_argument('--reread-days', type=int, default=5, help='an editable receipt (not approved) whose total is unchanged is still re-read after this many days (date / notes edits)')
     ap.add_argument('--reread-max', type=int, default=300, help='at most this many such re-reads per run and site (0 = off)')
+    ap.add_argument('--reread-days-returned', type=int, default=2, help='a RETURNED receipt (status R*, sent back to the hospital for correction) is re-read after this many days - they are the ones most likely to be edited')
+    ap.add_argument('--reread-max-returned', type=int, default=400, help='at most this many returned-receipt re-reads per run and site, on top of --reread-max (0 = off)')
+    ap.add_argument('--no-snapshot', dest='snapshot', action='store_false', help='do not write the daily dashboard snapshot (audit_smc_snapshots)')
     ap.add_argument('--no-departed', action='store_true', help='do not follow receipts that left the cards')
     ap.add_argument('--max-departed', type=int, default=200)
     ap.add_argument('--final-statuses', default='M1', type=lambda s: [x.strip() for x in s.split(',') if x.strip()])
