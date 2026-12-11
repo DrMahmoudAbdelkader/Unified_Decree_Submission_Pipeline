@@ -16,6 +16,10 @@ name: SF receipts sync (dashboard -> ledger, daily, NEW then OLD site, parallel 
 #   Approved receipts (status M1 = معتمد - إدارة شئون العلاج) are NEVER read or written: they can not change any more and their data comes from the claim files.
 #   A receipt that is followed while editable gets one last read when it turns M1, so its final value is the one stored.
 #   Editable receipts whose total did not change are still re-read every few days (reread_days), because an edit of dispensing dates or notes does not move the total.
+#   RETURNED receipts (status R*, sent back to the hospital for correction) are re-read sooner (every 2 days, up to 400 per site and run) - they are the ones being corrected.
+#   A changed TOTAL is always seen at once (the receipt list of a decree carries every receipt's value), so only date / notes edits wait for these re-reads.
+#   Every run also saves ONE dashboard snapshot per site and day (audit_smc_snapshots: card values, paid / unpaid totals), so the module's cumulative check no longer
+#   depends on a hand-uploaded HAR. Needs the claims-audit.js that adds the two hospitals' snapshots together (a snapshot is written per hospital).
 #   Both dashboards are the same host: NEW = hospital 102233 (type 1), OLD = hospital 101813 (type 42, all dates since ever).
 #
 # Needs: claims-audit-migration-v4.sql, -v5-sync-monitor.sql, -v5b-two-sites.sql AND claims-audit-migration-v6-site-keys.sql applied once (in that order);
@@ -57,6 +61,13 @@ on:
       reread_max:
         description: 'Editable receipts with an unchanged total that are re-read per site and run (dispensing dates / notes edits). 0 = off'
         default: '300'
+      reread_max_returned:
+        description: 'Same for RETURNED receipts (status R*), which are re-read sooner and on top of reread_max. 0 = off'
+        default: '400'
+      snapshot:
+        description: 'Save the daily dashboard snapshot (audit_smc_snapshots) for the module'
+        type: boolean
+        default: true
       per_batch:
         description: 'About this many receipts to investigate per parallel session'
         default: '120'
@@ -92,6 +103,8 @@ jobs:
           S: ${{ github.event.inputs.sites || 'both' }}
           CARDS: ${{ github.event.inputs.cards || 'P,R01,A01,A02' }}
           RR: ${{ github.event.inputs.reread_max || '300' }}
+          RRR: ${{ github.event.inputs.reread_max_returned || '400' }}
+          SNAP: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.snapshot != 'false' }}
           LIMIT: ${{ github.event.inputs.limit_decrees || '0' }}
           PERB: ${{ github.event.inputs.per_batch || '120' }}
           MAXB: ${{ github.event.inputs.max_batches || '8' }}
@@ -105,7 +118,8 @@ jobs:
             old) echo "sites=old" >> "$GITHUB_OUTPUT"; echo "run_new=false" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "sites=new,old" >> "$GITHUB_OUTPUT"; echo "run_new=true" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
           esac
-          PF="--cards $CARDS --reread-max $RR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
+          PF="--cards $CARDS --reread-max $RR --reread-max-returned $RRR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
+          if [ "$SNAP" != "true" ];     then PF="$PF --no-snapshot"; fi
           WF=""
           if [ "$DRY" = "true" ];       then PF="$PF --dry-run";   WF="$WF --dry-run";   fi
           if [ "$PLAN" = "true" ];      then PF="$PF --plan-only"; fi
