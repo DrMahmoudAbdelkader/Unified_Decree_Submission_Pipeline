@@ -45,6 +45,8 @@ def resolve(main, d, m, y=None):
     """d/m[/y] -> date nearest to `main` and inside the +-92 day window (else None). Tries d/m first, then m/d."""
     best = None
     for dd, mm in ((d, m), (m, d)):
+        if dd == d and mm == m and not (1 <= m <= 12): pass
+        elif dd == m and mm == d and (1 <= m <= 12 and 1 <= d <= 31): break     # d/m is a valid calendar date -> never swap to m/d (Egyptian d/m order)
         if not (1 <= mm <= 12 and 1 <= dd <= 31): continue
         if y is not None:
             yy = y + 2000 if y < 100 else y
@@ -60,28 +62,86 @@ def resolve(main, d, m, y=None):
             if cc and abs((cc - main).days) <= WINDOW_DAYS and best is None: best = cc
     return best
 
-def parse_notes(note, main):
-    """-> (kind, [(date, qty|None)]) ; kind in none|qty|dates|rejected"""
-    if note is None or (isinstance(note, float) and pd.isna(note)): return 'none', []
-    s = str(note).translate(AR).replace('\r', '\n')
+# ── notes parser v2 (12 Dec 2026) ────────────────────────────────────────────────────────────────────────────
+# Rule (user): the dispensing dates of a line = its MAIN date + every date written in the Notes, each counted once
+#   (a notes date equal to the main date is a duplicate, not a second dispensing).  The year comes from the main date.
+# What a "date" is: d/m, d-m, d/m/y, d-m-y, d.m.y (a dot only with a year), ISO y-m-d, and day lists  "2,10,16,23/3/2026" / "14&21/6".
+# What is NOT a date: 1.5, 1/2 vial, 3-4 مرات, 160 mg, prices; stay dates after دخول / خروج (hospital stay, not a dispensing).
+# Dates must lie in 2025-06-01 … today and within ±92 days of the main date, else they are dropped and flagged.
+MIN_VALID = dt.date(2025, 6, 1)
+FREQ_AFTER = re.compile(r'^\s*(?:مرات|مره|مرة|يوميا|يومي|يوم\b|ساعه|ساعات|اسبوع|شهر|حبه|حبة|حبات|قرص|اقراص|أقراص|كبسول|كبسوله|لاصق|لاصقه|وحدة|وحده|جنيه|جم|ملجم|مل\b|فيال|فيل|امبول|أمبول|times|daily|day|hr\b|h\b|vial|amp|tab|cap|ml|mg|mcg|iu|cc|gm|g\b|x\b|%|\*)', re.I)
+BEFORE_FRAC = re.compile(r'(?:نصف|كل|x|\*)\s*$', re.I)
+STAY = re.compile(r'(?:الدخول|دخول|الخروج|خروج)\s*(?:يوم|من|في|فى|بتاريخ)?\s*(\d{1,2})[ \t]*[/\-.][ \t]*(\d{1,2})(?:[ \t]*[/\-.][ \t]*(\d{2,5}))?')
+DAYLIST = re.compile(r'(?<![\d/.,\-])((?:\d{1,2}[ \t]*[,&،+و][ \t]*)+)(\d{1,2})[ \t]*([/\-.])[ \t]*(\d{1,2})(?:[ \t]*\3[ \t]*(\d{2,5}))?(?!\d)')
+DMY2 = re.compile(r'(?<![\d/.,])(\d{1,2})([/\-.])(\d{1,2})(?:\2(\d{2,5}))?(?!\d)')
+LONE_FRACTION = re.compile(r'^\s*([1-4])\s*/\s*([2-4])\s*$')
+
+def _clean(note):
+    s = str(note).translate(AR)
+    s = s.replace('_x000D_', '\n').replace('\r', '\n').replace('\xa0', ' ').replace('٫', '.')
+    return s
+
+def _year(y):
+    if y is None: return None
+    y = str(y)
+    if len(y) == 5: y = y[:2] + y[3:]            # 20026 -> 2026 (typing slip)
+    y = int(y)
+    return y if (y < 100 or 2000 <= y <= 2100) else None
+
+def analyse(note, main):
+    """-> {'kind': none|qty|dates|rejected, 'toks': [(date, qty|None)], 'flags': set()}"""
+    out = {'kind': 'none', 'toks': [], 'flags': set()}
+    if note is None or (isinstance(note, float) and pd.isna(note)): return out
+    s = _clean(note); fl = out['flags']; today = dt.date.today()
+    def ok(d):
+        if d is None: return False
+        if d < MIN_VALID or d > today: fl.add('out_of_window_dropped'); return False
+        return True
     qt = []
     for m in QTY_TOK.finditer(s):
-        d = resolve(main, int(m.group(2)), int(m.group(3)), int(m.group(4)) if m.group(4) else None)
-        if d: qt.append((d, float(m.group(1))))
-    if qt: return 'qty', qt
-    s2 = QTY_TOK.sub(' ', s); out = []
-    for m in ISO_TOK.finditer(s2):
-        d = _safe(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        if d and abs((d - main).days) <= WINDOW_DAYS: out.append((d, None))
-    s3 = ISO_TOK.sub(' ', s2)
-    for m in DMY_TOK.finditer(s3):
-        if UNIT_AFTER.match(s3[m.end():m.end() + 8]): continue
-        a, b = int(m.group(1)), int(m.group(2)); y = int(m.group(3)) if m.group(3) else None
-        if y is None and a <= 2 and b <= 12 and len(s3.strip()) <= 6: pass   # lone "1/2"-style tokens are tested below
-        d = resolve(main, a, b, y)
-        if d: out.append((d, None))
-    if out: return 'dates', out
-    return ('rejected' if re.search(r'\d{1,2}\s*[/\-.]\s*\d{1,2}', s) else 'none'), []
+        d = resolve(main, int(m.group(2)), int(m.group(3)), _year(m.group(4)))
+        if d and ok(d): qt.append((d, float(m.group(1))))
+    if qt:
+        out.update(kind='qty', toks=qt)
+        if any(d.month != main.month or d.year != main.year for d, _ in qt): fl.add('other_month')
+        return out
+    s = QTY_TOK.sub(' ', s)
+    if STAY.search(s): fl.add('stay_dates_ignored'); s = STAY.sub(' ', s)
+    if LONE_FRACTION.match(s) and int(LONE_FRACTION.match(s).group(1)) < int(LONE_FRACTION.match(s).group(2)): fl.add('fraction_ignored'); return out
+    found, cand = [], 0
+    for m in ISO_TOK.finditer(s):
+        cand += 1; d = _safe(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if d and abs((d - main).days) <= WINDOW_DAYS and ok(d): found.append(d)
+        else: fl.add('far_or_invalid_dropped')
+    s = ISO_TOK.sub(' ', s)
+    def take(day, mon, yr):
+        nonlocal cand
+        cand += 1; d = resolve(main, day, mon, _year(yr))
+        if d and ok(d): found.append(d)
+        else: fl.add('far_or_invalid_dropped')
+    def daylist(m):
+        fl.add('day_list')
+        for x in re.findall(r'\d{1,2}', m.group(1)): take(int(x), int(m.group(4)), m.group(5))
+        take(int(m.group(2)), int(m.group(4)), m.group(5)); return ' '
+    s = DAYLIST.sub(daylist, s)
+    s = re.sub(r'[ \t]*([/\-.])[ \t]*', r'\1', s)                      # "7 /5- 10 /5" -> "7/5-10/5"
+    for m in DMY2.finditer(s):
+        a, sep, b, y = int(m.group(1)), m.group(2), int(m.group(3)), m.group(4)
+        if sep == '.' and y is None: continue                           # 1.5 is a number, not a date
+        if y is None and FREQ_AFTER.match(s[m.end():m.end() + 14]): continue
+        if y is None and BEFORE_FRAC.search(s[max(0, m.start() - 6):m.start()]): continue
+        take(a, b, y)
+    uniq = sorted(set(found))
+    if uniq:
+        out.update(kind='dates', toks=[(d, None) for d in uniq])
+        if any(d.month != main.month or d.year != main.year for d in uniq): fl.add('other_month')
+        return out
+    if cand: out['kind'] = 'rejected'
+    return out
+
+def parse_notes(note, main):
+    """-> (kind, [(date, qty|None)]) ; kind in none|qty|dates|rejected   (same signature as before)"""
+    r = analyse(note, main); return r['kind'], r['toks']
 
 def allocate(main, qty, kind, toks):
     """-> [(date, share)] shares sum to 1. qty tokens split by quantity (remainder stays on the main date);
