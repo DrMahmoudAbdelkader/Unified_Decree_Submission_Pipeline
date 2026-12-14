@@ -276,12 +276,23 @@ def finding_fingerprint(f: dict) -> str:
 
 
 # ───────────────────────────────────────────────────────────── IO
+def usable_run(r: dict) -> bool:
+    err = str(r.get("error") or "")
+    return r.get("status") == "ok" or (r.get("status") == "partial" and "did not finish" not in err and "RUN STOPPED" not in err)
+
+
 def ledger_freshness(rest: Rest) -> dict:
-    rows = rest.get_all("audit_sf_ingest_log", "site,status,run_at", {"status": "eq.ok"}, order="run_at.desc", cap=40)
+    # a "partial" run whose sessions all finished (only a few unreadable receipts) IS a fresh sync; one that lost sessions is not
     seen: Dict[str, str] = {}
-    for r in rows[:40]:
-        seen.setdefault(r["site"], r["run_at"])
-    asof = min((ts(v) for v in seen.values()), default=None)
+    lagging = False
+    for site in ("new", "old"):
+        rows = rest.get_all("audit_sf_ingest_log", "site,status,error,run_at", {"site": f"eq.{site}"}, order="run_at.desc", cap=20)[:20]
+        good = next((r for r in rows if usable_run(r)), None)
+        if good:
+            seen[site] = good["run_at"]
+        elif rows:
+            lagging = True                                             # this site is synced, but not successfully lately
+    asof = None if lagging else min((ts(v) for v in seen.values()), default=None)
     return {"sites": seen, "asof": asof}
 
 
