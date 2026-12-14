@@ -1,0 +1,67 @@
+# Place at: .github/workflows/pending-billing-match.yml
+# ============================================================================
+# Pending-Billing Reconciler engine.   DB-only (no SMC login, no browser) -> ~1-3 minutes.
+#
+#   WHEN IT RUNS
+#     1. right after the nightly "SF receipts sync" finishes (workflow_run) - evidence is as fresh as it can be
+#     2. fallback schedule 02:30 UTC; skipped automatically if a scheduled/after-sync run finished < 6 h ago
+#     3. from the module page "مطابقة الآن"  (Edge Function trigger-pbm-run -> workflow_dispatch with run_id)
+#     4. "مزامنة من SMC ثم مطابقة" dispatches the SYNC workflow first; when it finishes, (1) fires and
+#        attaches itself to the waiting request.
+#   SAFE: one run at a time (concurrency + pbm_run_claim); it only writes pbm_* tables.
+# Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY  (same as the sync workflow)
+# ============================================================================
+name: Pending billing reconciler
+
+on:
+  workflow_run:
+    # must equal the first line "name:" of sf-receipts-sync.yml EXACTLY
+    workflows: ["SF receipts sync (dashboard -> ledger, daily, NEW then OLD site, parallel sessions per site)"]
+    types: [completed]
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "pbm_runs.id created by the page (leave empty for a manual run from the Actions tab)"
+        required: false
+        default: ""
+      scope:
+        description: 'Optional JSON: {"order_ids":[1,2]} or {"national_id":"..."}  (empty = every pending entry)'
+        required: false
+        default: ""
+      force:
+        description: "Run even if a fresh run exists"
+        type: boolean
+        default: true
+
+concurrency:
+  group: pending-billing-match
+  cancel-in-progress: false
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --disable-pip-version-check --quiet requests
+      - name: Unit tests (pure core) - a broken rule must never write findings
+        run: python -m unittest tests.test_pbm_core
+      - name: Match pending entries against the saved receipts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PBM_SCOPE: ${{ github.event.inputs.scope }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.event.inputs.run_id }}
+          TRIGGER: ${{ github.event_name }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          ARGS="--trigger $TRIGGER"
+          if [ -n "$RUN_ID" ]; then ARGS="$ARGS --run-id $RUN_ID"; fi
+          if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
+          python pending_billing_matcher.py $ARGS
