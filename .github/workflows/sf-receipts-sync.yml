@@ -31,7 +31,8 @@ name: SF receipts sync (dashboard -> ledger, daily, NEW then OLD site, parallel 
 
 on:
   schedule:
-    - cron: '0 20 * * *'          # every day 20:00 UTC (~22:00/23:00 Cairo). After the 19:30 SMC snapshot, before the 23:00 nightly chain.
+    - cron: '17 20 * * *'         # every day 20:17 UTC (off the top of the hour, where GitHub delays / drops schedules most)
+    - cron: '47 23 * * *'         # backup: does nothing if the run above already covered both sites
   workflow_dispatch:
     inputs:
       sites:
@@ -96,7 +97,23 @@ jobs:
       run_old:  ${{ steps.s.outputs.run_old }}
       pflags:   ${{ steps.s.outputs.pflags }}
       wflags:   ${{ steps.s.outputs.wflags }}
+      skip:     ${{ steps.g.outputs.skip }}
     steps:
+      - name: Backup schedule - skip if tonight's run already happened
+        id: g
+        if: github.event_name == 'schedule' && github.event.schedule == '47 23 * * *'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          SINCE=$(date -u -d '12 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          done_sites=0
+          for site in new old; do
+            n=$(curl -sf "$SUPABASE_URL/rest/v1/audit_sf_ingest_log?select=run_id&site=eq.$site&status=neq.failed&run_at=gte.$SINCE&or=(error.is.null,error.not.ilike.*did%20not%20finish*)&limit=1" \
+                  -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" | jq length) || n=0
+            if [ "${n:-0}" -gt 0 ]; then done_sites=$((done_sites+1)); fi
+          done
+          if [ "$done_sites" -eq 2 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Both sites already synced - nothing to do."; fi
       - name: Decide what to run
         id: s
         env:
@@ -125,6 +142,7 @@ jobs:
           if [ "$PLAN" = "true" ];      then PF="$PF --plan-only"; fi
           if [ "$DEEP" = "true" ];      then PF="$PF --deep"; fi
           if [ "$RECONCILE" = "true" ]; then PF="$PF --reconcile"; WF="$WF --reconcile"; fi
+          if [ "${{ steps.g.outputs.skip }}" = "true" ]; then echo "run_new=false" >> "$GITHUB_OUTPUT"; echo "run_old=false" >> "$GITHUB_OUTPUT"; fi
           echo "pflags=$PF" >> "$GITHUB_OUTPUT"
           echo "wflags=$WF" >> "$GITHUB_OUTPUT"
 
@@ -281,7 +299,8 @@ jobs:
 
   sync_old:
     needs: [setup, plan_old]
-    if: needs.plan_old.outputs.count != '' && needs.plan_old.outputs.count != '0' && github.event.inputs.plan_only != 'true'
+    # !cancelled(): without it GitHub skips this job whenever a NEW-site session failed earlier in the chain
+    if: ${{ !cancelled() && needs.plan_old.result == 'success' && needs.plan_old.outputs.count != '' && needs.plan_old.outputs.count != '0' && github.event.inputs.plan_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -347,7 +366,7 @@ jobs:
   health:
     # turns the run red when a site did not run / failed / ended with dashboard != ledger (skipped for dry runs and plan-only runs)
     needs: [setup, finalize_new, finalize_old]
-    if: always() && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
+    if: always() && needs.setup.outputs.skip != 'true' && github.event.inputs.dry_run != 'true' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
