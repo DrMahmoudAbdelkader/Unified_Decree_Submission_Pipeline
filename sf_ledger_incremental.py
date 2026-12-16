@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sf_service_ledger import serial_to_date, parse_notes, allocate, _has, read_xlsb_sheet   # noqa: E402
+from sf_service_ledger import serial_to_date, parse_notes, analyse, allocate, _has, read_xlsb_sheet, PARSER_VERSION   # noqa: E402
 import sf_sync_audit as audit   # noqa: E402
 
 LATE_DAYS_DEFAULT = 7
@@ -53,6 +53,16 @@ def _id(v):
 
 def _h(*parts, n=24):
     return hashlib.sha1('\x1f'.join(str(p) for p in parts).encode('utf-8')).hexdigest()[:n]
+
+OVERRIDES = {}      # {line_key: [(date, qty|None)]}  corrections made by a person in the quality-review screen; they win over the parser
+def set_overrides(d):
+    OVERRIDES.clear(); OVERRIDES.update(d or {})
+
+def _content_hash(k, a, b, c, u, x):
+    parts = [_id(a), _id(b), str(c) if _has(c) else '', str(u) if _has(u) else '', str(x) if _has(x) else '']
+    ov = OVERRIDES.get(k)
+    if ov is not None: parts.append('OV:' + ';'.join(f'{d.isoformat()}={q}' for d, q in ov))     # only when an override exists: every other hash is unchanged
+    return _h(*parts, n=16)
 
 def load_lines(frames):
     """-> (lines DataFrame with line_key/content_hash/main_date, stats). Lines present in 2+ parts count once."""
@@ -77,8 +87,8 @@ def load_lines(frames):
     A['_n'] = A.groupby(['part', '_k']).cumcount()
     A = A.sort_values(['_k', '_n', 'part']).drop_duplicates(['_k', '_n'], keep='first').reset_index(drop=True)
     A['line_key'] = [_h(k, n) for k, n in zip(A['_k'], A['_n'])]
-    A['content_hash'] = [_h(_id(a), _id(b), str(c) if _has(c) else '', str(u) if _has(u) else '', str(x) if _has(x) else '', n=16)
-                         for a, b, c, u, x in zip(A['ID_Number'], A['Decree_Number'], A['Notes'], A['Unit'], A['Unified'])]
+    A['content_hash'] = [_content_hash(k, a, b, c, u, x)
+                         for k, a, b, c, u, x in zip(A['line_key'], A['ID_Number'], A['Decree_Number'], A['Notes'], A['Unit'], A['Unified'])]
     st = {'lines_raw': int(sum(len(d) for d in out)), 'lines': int(len(A)), 'no_date': int(A['main'].isna().sum()),
           'no_date_value': round(float(A.loc[A['main'].isna(), 'Price'].sum()), 2)}
     return A, st
@@ -90,14 +100,23 @@ def build_pieces(A):
     for r in A.itertuples(index=False):
         main = r.main
         if main is None: continue
-        kind, toks = parse_notes(r.Notes, main)
+        a = analyse(r.Notes, main); kind, toks, flags = a['kind'], a['toks'], set(a['flags'])
+        ov = OVERRIDES.get(r.line_key)
+        if ov is not None:
+            toks = [(d, q) for d, q in ov]; flags.add('manual_override')
+            kind = 'none' if not toks else ('qty' if all(q is not None for _, q in toks) else 'dates')
         if kind in st: st[kind] += 1
         al = sorted(allocate(main, r.Quantity, kind, toks), key=lambda x: x[0])
         cat = 'drug' if (_has(r.Unit) or _has(r.Unified)) else 'service'
         pid, dec, price = _id(r.ID_Number), _id(r.Decree_Number), float(r.Price)
         item = str(r.Item_Name)[:200]
         qty = float(r.Quantity)
-        info[r.line_key] = {'hash': r.content_hash, 'value': price, 'main': main, 'qty': qty, 'rid': r.rid_n, 'dec': dec}
+        raw_date = getattr(r, 'Date_Raw', None)
+        if _has(raw_date): flags.add('undated_fallback')
+        info[r.line_key] = {'hash': r.content_hash, 'value': price, 'main': main, 'qty': qty, 'rid': r.rid_n, 'dec': dec,
+                            # what the parser concluded - stored in audit_sf_line_notes so a person can check it (never used to decide anything)
+                            'pid': pid, 'item': item, 'kind': kind, 'flags': sorted(flags), 'notes': str(r.Notes) if _has(r.Notes) else None,
+                            'dates': [d.isoformat() for d, _ in al], 'date_raw': str(raw_date)[:60] if _has(raw_date) else None}
         for i, (d, sh) in enumerate(al):
             P.append({'line_key': r.line_key, 'piece_no': i, 'receipt_id': r.rid_n, 'decree_number': dec, 'patient_id': pid,
                       'item_name': item, 'cat': cat, 'kind': kind, 'service_date': d.isoformat(), 'main_date': main.isoformat(),
@@ -116,7 +135,9 @@ class MemoryStore:
         s = pd.read_pickle(self.f) if os.path.exists(self.f) else {}
         self.lines = s.get('lines', pd.DataFrame(columns=PIECE_COLS + ['first_seen', 'run_id', 'removed_at', 'card_flag']))
         self.logs = s.get('logs', []); self.actions = s.get('actions', []); self.daily = s.get('daily'); self.meta = s.get('meta')
-    def _save(self): pd.to_pickle({'lines': self.lines, 'logs': self.logs, 'actions': self.actions, 'daily': self.daily, 'meta': self.meta}, self.f)
+        self.notes = s.get('notes', {}); self.diffs = s.get('diffs', {}); self.overrides = s.get('overrides', {})
+    def _save(self): pd.to_pickle({'lines': self.lines, 'logs': self.logs, 'actions': self.actions, 'daily': self.daily, 'meta': self.meta,
+                                   'notes': self.notes, 'diffs': self.diffs, 'overrides': self.overrides}, self.f)
     def state(self):
         z = self.lines[self.lines.piece_no == 0]
         return {k: (h, fs, ra is not None and not pd.isna(ra), float(v)) for k, h, fs, ra, v in zip(z.line_key, z.content_hash, z.first_seen, z.removed_at, z.line_value)}
@@ -128,6 +149,19 @@ class MemoryStore:
         m = self.lines.line_key.isin(set(keys)); self.lines.loc[m, 'removed_at'] = day
     def write_log(self, e): self.logs.append(e)
     def write_actions(self, rows): self.actions.extend(rows)
+    # quality-review tables (never allowed to stop a sync: callers wrap them)
+    def write_notes(self, rows):
+        for r in rows: self.notes[r['line_key']] = {**self.notes.get(r['line_key'], {}), **r}
+    def mark_notes_removed(self, keys, day):
+        for k in keys:
+            if k in self.notes: self.notes[k]['removed_at'] = day
+    def replace_diffs(self, site, rows): self.diffs[site] = list(rows)
+    def load_overrides(self): return {k: list(v) for k, v in self.overrides.items()}
+    def piece_dates(self, keys):
+        z = self.lines[self.lines.line_key.isin(set(keys)) & self.lines.removed_at.isna()]
+        out = {}
+        for k, d in zip(z.line_key, z.service_date): out.setdefault(k, []).append(str(d)[:10])
+        return {k: sorted(v) for k, v in out.items()}
     def lines_of(self, keys):
         z = self.lines[(self.lines.piece_no == 0) & self.lines.line_key.isin(set(keys))]
         return {r.line_key: {'receipt_id': r.receipt_id, 'quantity': r.quantity, 'line_value': float(r.line_value), 'source_site': r.source_site} for r in z.itertuples()}
@@ -186,6 +220,29 @@ class SupabaseStore:
                 out[x['line_key']] = {'receipt_id': x['receipt_id'], 'quantity': x['quantity'], 'line_value': float(x['line_value']), 'source_site': x['source_site']}
         return out
     def refresh_daily(self): self._req('POST', 'rpc/refresh_sf_service_daily', data='{}')
+    # quality-review tables (sfi_migration.sql). Callers treat a failure as a warning: the ledger itself must never depend on them.
+    def _upsert_batches(self, table, key, rows, n=400):
+        for i in range(0, len(rows), n):
+            g = {}
+            for r in rows[i:i + n]: g.setdefault(tuple(sorted(r)), []).append(r)         # PostgREST: identical keys in every object of a batch
+            for x in g.values(): self._req('POST', f'{table}?on_conflict={key}', data=json.dumps(x, default=str), headers={'Prefer': 'resolution=merge-duplicates,return=minimal'})
+    def write_notes(self, rows): self._upsert_batches('audit_sf_line_notes', 'line_key', rows)
+    def mark_notes_removed(self, keys, day):
+        keys = list(keys)
+        for i in range(0, len(keys), 80): self._req('PATCH', 'audit_sf_line_notes?line_key=in.(' + ','.join(keys[i:i + 80]) + ')', data=json.dumps({'removed_at': day}), headers={'Prefer': 'return=minimal'})
+    def replace_diffs(self, site, rows):
+        self._req('DELETE', f'sfi_verify_diffs?site=eq.{site}')
+        self._upsert_batches('sfi_verify_diffs', 'site,receipt_id', rows, 500)
+    def load_overrides(self):
+        out = {}
+        for x in self._req('GET', 'audit_sf_notes_overrides?select=line_key,dates&active=eq.true&limit=5000').json():
+            out[x['line_key']] = [(dt.date.fromisoformat(d['d']), d.get('q')) for d in (x.get('dates') or [])]
+        return out
+    def piece_dates(self, keys):
+        out = {}; keys = list(keys)
+        for i in range(0, len(keys), 60):
+            for x in self._req('GET', 'audit_sf_service_lines?select=line_key,service_date&removed_at=is.null&line_key=in.(' + ','.join(keys[i:i + 60]) + ')&limit=5000').json(): out.setdefault(x['line_key'], []).append(str(x['service_date'])[:10])
+        return {k: sorted(v) for k, v in out.items()}
     def set_meta(self, m):
         self._req('POST', 'audit_settings?on_conflict=key', data=json.dumps([{'key': 'sf_ledger', 'value': m}]), headers={'Prefer': 'resolution=merge-duplicates,return=minimal'})
     def commit(self): pass

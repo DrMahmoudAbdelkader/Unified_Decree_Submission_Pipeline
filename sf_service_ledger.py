@@ -4,6 +4,7 @@ import re, datetime as dt
 import pandas as pd
 
 AR = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
+PARSER_VERSION = 'v2.1-2026-12-16'     # stored with every reviewed line
 WINDOW_DAYS = 92                    # extra dates must lie within ~3 months of the main dispensing date
 UNIT_AFTER = re.compile(r'^\s*(?:vial|amp|tab|cap|ml|mg|mcg|iu|cc|gm|g\b|مل|ملجم|جم|امبول|أمبول|فيال|قرص|حقن|شريط|\*|x\b)', re.I)
 QTY_TOK = re.compile(r'عدد\s*(\d+(?:\.\d+)?)\s*\(\s*(\d{1,4})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(\d{2,4}))?\s*\)')
@@ -70,6 +71,9 @@ def resolve(main, d, m, y=None):
 # Dates must lie in 2025-06-01 … today and within ±92 days of the main date, else they are dropped and flagged.
 MIN_VALID = dt.date(2025, 6, 1)
 FREQ_AFTER = re.compile(r'^\s*(?:مرات|مره|مرة|يوميا|يومي|يوم\b|ساعه|ساعات|اسبوع|شهر|حبه|حبة|حبات|قرص|اقراص|أقراص|كبسول|كبسوله|لاصق|لاصقه|وحدة|وحده|جنيه|جم|ملجم|مل\b|فيال|فيل|امبول|أمبول|times|daily|day|hr\b|h\b|vial|amp|tab|cap|ml|mg|mcg|iu|cc|gm|g\b|x\b|%|\*)', re.I)
+DAYWORD_AFTER = re.compile(r'^\s*(?:يوم\b|يوميا|يومي|day\b|daily\b)', re.I)       # the only frequency words that can also be the label of the next date
+SEP_BEFORE_DATE = re.compile(r'^\s*[*x×]\s*\d{1,2}\s*[/\-.]\s*\d{1,2}', re.I)
+SEP_AFTER_DATE = re.compile(r'\d{1,2}\s*[/\-.]\s*\d{1,2}\s*[*x×]\s*$', re.I)
 BEFORE_FRAC = re.compile(r'(?:نصف|كل|x|\*)\s*$', re.I)
 STAY = re.compile(r'(?:الدخول|دخول|الخروج|خروج)\s*(?:يوم|من|في|فى|بتاريخ)?\s*(\d{1,2})[ \t]*[/\-.][ \t]*(\d{1,2})(?:[ \t]*[/\-.][ \t]*(\d{2,5}))?')
 DAYLIST = re.compile(r'(?<![\d/.,\-])((?:\d{1,2}[ \t]*[,&،+و][ \t]*)+)(\d{1,2})[ \t]*([/\-.])[ \t]*(\d{1,2})(?:[ \t]*\3[ \t]*(\d{2,5}))?(?!\d)')
@@ -128,8 +132,20 @@ def analyse(note, main):
     for m in DMY2.finditer(s):
         a, sep, b, y = int(m.group(1)), m.group(2), int(m.group(3)), m.group(4)
         if sep == '.' and y is None: continue                           # 1.5 is a number, not a date
-        if y is None and FREQ_AFTER.match(s[m.end():m.end() + 14]): continue
-        if y is None and BEFORE_FRAC.search(s[max(0, m.start() - 6):m.start()]): continue
+        after = s[m.end():m.end() + 14]
+        fraction_like = a < b <= 4                                       # 1/2, 1/4, 2/3, 3/4 ... : a dose, never a date worth guessing
+        if y is None and FREQ_AFTER.match(after):
+            # v2.1: (1) 'يوم 21/12 يوم 11/1' - 'يوم' (day) is the LABEL of the next date, not a dose frequency.
+            # (2) '22/6 * 23/6 * 24/6' - '*'/'x' between two date tokens is a separator, not a multiplication. Every other unit word (vial, mg, tab ...) is unchanged.
+            is_label = bool(DAYWORD_AFTER.match(after)) and not fraction_like
+            is_sep = bool(SEP_BEFORE_DATE.match(after)) and not fraction_like
+            if not (is_label or is_sep):
+                if not fraction_like and 1 <= a <= 31 and 1 <= b <= 12: fl.add('token_skipped_as_dose')   # could have been a date: visible in the quality review
+                continue
+        if y is None and BEFORE_FRAC.search(s[max(0, m.start() - 6):m.start()]):
+            if not (SEP_AFTER_DATE.search(s[max(0, m.start() - 14):m.start()]) and not fraction_like):
+                if not fraction_like and 1 <= a <= 31 and 1 <= b <= 12: fl.add('token_skipped_as_dose')
+                continue
         take(a, b, y)
     uniq = sorted(set(found))
     if uniq:

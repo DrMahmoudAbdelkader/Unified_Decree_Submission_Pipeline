@@ -99,6 +99,30 @@ def reconcile(dash, ledger, tol=TOL_RECEIPT):
             ok += 1
     return {'missing': missing, 'mismatch': mismatch, 'ok': ok}
 
+TOL_PAGE = 0.05            # EGP: the receipt page's item sum vs the ledger (both are sums of 2-decimal prices, so they must agree to the cent)
+EXPLAINED = ('EMPTY_PAGE', 'SMC_INTERNAL')        # SMC-side anomalies: nothing the ledger can do about them, but each one is recorded and shown
+UNEXPLAINED = ('UNREAD', 'LEDGER_GAP')            # OUR side: lines were lost / never written -> red + re-read
+
+def classify_difference(dash_total, reg, led, tol=TOL_RECEIPT, tol_page=TOL_PAGE):
+    """One dashboard receipt whose ledger total differs from the dashboard (or has no lines) -> (class, explanation).
+       dash_total = what the dashboard list shows NOW | reg = the registry row of the last read (items_count, items_value, receipt_value) | led = {'lines','value'} or {}
+         UNREAD       the receipt was never read (or the read was reset): nothing to compare yet                  -> unexplained, read it
+         EMPTY_PAGE   SMC lists a receipt with a value, but its page holds no item rows                            -> explained (SMC side)
+         SMC_INTERNAL SMC's page items add up to something else than SMC's own list total; the ledger equals the page -> explained (SMC side)
+         LEDGER_GAP   the page items do not equal what the ledger holds, or the receipt changed since it was read   -> unexplained, read it again"""
+    n = None if not reg else reg.get('items_count')
+    if reg is None or n is None: return 'UNREAD', 'no completed read of this receipt in the registry'
+    lines, val = int((led or {}).get('lines') or 0), float((led or {}).get('value') or 0.0)
+    page = float(reg.get('items_value') or 0.0)
+    rv = reg.get('receipt_value')
+    if rv is not None and abs(float(rv) - float(dash_total)) > tol:      # the page facts are from BEFORE the receipt changed: never call that an SMC anomaly
+        return 'LEDGER_GAP', f'receipt changed on SMC since it was last read (list was {float(rv):,.2f}, now {float(dash_total):,.2f})'
+    if int(n) == 0:
+        return 'EMPTY_PAGE', ('SMC lists the receipt but its page has no item rows' if lines == 0 else 'SMC page has no item rows now; the ledger keeps the lines stored earlier')
+    if abs(page - val) > tol_page: return 'LEDGER_GAP', f'page items sum {page:,.2f} but the ledger holds {val:,.2f}'
+    if abs(float(dash_total) - page) > tol: return 'SMC_INTERNAL', f'SMC list shows {float(dash_total):,.2f} but its own page items add up to {page:,.2f}'
+    return 'LEDGER_GAP', 'ledger equals the page but differs from the dashboard (stale list?)'
+
 def verify_cards(dash, ledger, tol=TOL_RECEIPT):
     """-> (cards, verified, diff)   cards = {flag: {dash_receipts, dash_value, ledger_receipts, ledger_value, missing, mismatched}}
        verified is True only when EVERY dashboard receipt is in the ledger with the same total (±tol);
@@ -159,7 +183,9 @@ def _gap(r):
     cards = r.get('cards')
     if not isinstance(cards, dict): return None
     c = [v for k, v in cards.items() if not str(k).startswith('_') and isinstance(v, dict)]
-    return sum(int(v.get('missing') or 0) for v in c), sum(int(v.get('mismatched') or 0) for v in c)
+    # differences already classified as SMC-side anomalies (explained_*) are not a sync fault
+    return (sum(int(v.get('missing') or 0) - int(v.get('explained_missing') or 0) for v in c),
+            sum(int(v.get('mismatched') or 0) - int(v.get('explained_mismatched') or 0) for v in c))
 
 def check_recent(runs, sites, max_age_hours, now=None, warnings=None):
     """pure: runs = audit_sf_ingest_log rows (newest first) -> list of problem strings (empty = healthy).
@@ -172,6 +198,9 @@ def check_recent(runs, sites, max_age_hours, now=None, warnings=None):
         age = (now - at).total_seconds() / 3600
         if age > max_age_hours: problems.append(f'[{site}] last run is {age:.0f} h old (limit {max_age_hours:g} h)')
         if r.get('status') == 'failed': problems.append(f"[{site}] last run FAILED: {r.get('error') or ''}")
+        ex = (r.get('cards') or {}).get('_explained') if isinstance(r.get('cards'), dict) else None
+        if r.get('verified') is not False and ex and int(ex.get('receipts') or 0) > 0 and warnings is not None:
+            warnings.append(f"[{site}] {ex['receipts']} receipt(s) (Σ {ex.get('value')}) differ from the dashboard for SMC-side reasons {ex.get('by_class')} - every one is listed in the integrity screen")
         if r.get('verified') is False:
             g = _gap(r); recent = mine[:PERSIST_RUNS]
             persistent = len(recent) >= PERSIST_RUNS and all(x.get('verified') is False for x in recent)
