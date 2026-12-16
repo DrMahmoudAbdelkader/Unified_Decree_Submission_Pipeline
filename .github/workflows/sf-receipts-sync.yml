@@ -135,7 +135,7 @@ jobs:
             old) echo "sites=old" >> "$GITHUB_OUTPUT"; echo "run_new=false" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "sites=new,old" >> "$GITHUB_OUTPUT"; echo "run_new=true" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
           esac
-          PF="--cards $CARDS --reread-max $RR --reread-max-returned $RRR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
+          PF="--plan-sessions 4 --cards $CARDS --reread-max $RR --reread-max-returned $RRR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
           if [ "$SNAP" != "true" ];     then PF="$PF --no-snapshot"; fi
           WF=""
           if [ "$DRY" = "true" ];       then PF="$PF --dry-run";   WF="$WF --dry-run";   fi
