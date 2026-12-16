@@ -138,7 +138,10 @@ def ts(x) -> Optional[dt.datetime]:
 
 # ───────────────────────────────────────────────────────────── item identity resolver
 class Resolver:
-    def __init__(self, rows: List[dict]):
+    def __init__(self, rows: List[dict], links: Optional[List[dict]] = None):
+        self.links = collections.defaultdict(set)
+        for x in links or []:
+            self.links[C.norm_text(x["em_name"])].add(x["canonical"])
         self.em, self.smc_raw, self.smc_key = {}, {}, {}
         self.labels: Dict[str, str] = {}
         self.known = set()
@@ -170,6 +173,8 @@ class Resolver:
                 return "ignored", None
             if r["status"] in ("mapped", "auto") and r.get("canonical"):
                 return "mapped", r["canonical"]
+        if self.links.get(C.norm_text(raw)):
+            return "mapped", sorted(self.links[C.norm_text(raw)])[0]
         k = C.item_key(raw)
         c = self.smc_key.get(k)
         if c:
@@ -216,6 +221,8 @@ def compute_findings(orders: List[dict], done_orders: Dict[int, List[dict]], led
             v = float(it.get("total_value") or 0) or (q * float(it.get("unit_price") or 0))
             x = C.Item(int(o["id"]), int(it.get("id") or 0), raw, q, v, d(it.get("dispensing_date")) or od, canon, conf)
             x.done = done
+            if conf == "mapped":
+                x.canons = tuple(sorted(resolver.links.get(C.norm_text(raw), ())))
             out.append(x)
         return out
 
@@ -386,7 +393,8 @@ def run(args) -> int:
         orders = load_orders(rest, scope)
         print(f"ledger as of {fresh['asof']} ; pending orders in scope: {len(orders)}")
         names = user_names(rest, [o.get("created_by") for o in orders])
-        resolver = Resolver(rest.get_all("pbm_item_map", "side,raw_text,norm_key,canonical,label,status,id"))
+        resolver = Resolver(rest.get_all("pbm_item_map", "side,raw_text,norm_key,canonical,label,status,id"),
+                            rest.get_all("pbm_item_links", "em_name,canonical", order="em_name.asc,canonical.asc"))
         pids = sorted({o["patient_id"] for o in orders})
         nid_from: Dict[str, dt.date] = {}
         min_by_pid: Dict[int, dt.date] = {}

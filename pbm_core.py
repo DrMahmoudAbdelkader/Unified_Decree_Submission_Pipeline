@@ -184,6 +184,7 @@ class Item:                          # one Enhanced-Monitor item
     status: str = ""
     reasons: List[str] = field(default_factory=list)
     coverage: float = 0.0
+    canons: tuple = ()               # explicit many-to-many links (any of them may pay)
     done: bool = False               # belongs to an already-completed order (pre-consumption only)
 
     def __post_init__(self):
@@ -256,11 +257,13 @@ def assign(items: List[Item], pieces: List[Piece], tol: int = TOL_DAYS_DEFAULT):
         if it.date is None or it.conf not in ("mapped", "auto"):
             continue
         for pc in pieces:
+            if pc.canon not in (it.canons or (it.canon,)):
+                continue
             dd = abs((pc.date - it.date).days)
             if dd > tol:
                 continue
-            pairs.append((-_score(it, pc, dd), it.date, it.order_id, it.item_id, pc.receipt_id, pc.line_key, pc.piece_no, dd, it, pc))
-    pairs.sort(key=lambda p: p[:7])
+            pairs.append((-_score(it, pc, dd), len(it.canons) or 1, it.date, it.order_id, it.item_id, pc.receipt_id, pc.line_key, pc.piece_no, dd, it, pc))
+    pairs.sort(key=lambda p: p[:8])
     for *_k, dd, it, pc in pairs:
         qty_mode = it.qty and it.qty > 0
         if qty_mode:
@@ -335,24 +338,10 @@ def _finish_item(it: Item, order_decree: str):
 
 def evaluate_patient(pending: List[Item], done: List[Item], pieces: List[Piece], *, tol: int = TOL_DAYS_DEFAULT) -> None:
     """Mutates `pending` items (status / used / coverage).  `done` = the patient's completed orders' items (pre-consumption)."""
-    by_canon: Dict[str, List[Piece]] = {}
-    for pc in pieces:
-        by_canon.setdefault(pc.canon, []).append(pc)
-    d_by, p_by = {}, {}
     for it in done:
-        if it.canon:
-            d_by.setdefault(it.canon, []).append(it)
-    for it in pending:
-        if it.canon:
-            p_by.setdefault(it.canon, []).append(it)
-    for canon in set(d_by) | set(p_by):
-        pcs = by_canon.get(canon, [])
-        if not pcs:
-            continue
-        for it in d_by.get(canon, []):
-            it.reset()
-        assign(d_by.get(canon, []), pcs, tol)          # phase A: registered doses use their pieces first
-        assign(p_by.get(canon, []), pcs, tol)          # phase B: pending items get what is left
+        it.reset()
+    assign(done, pieces, tol)          # phase A: registered doses use their pieces first
+    assign(pending, pieces, tol)       # phase B: pending items get what is left
 
 
 # ───────────────────────────────────────────────────────────── order level
@@ -427,5 +416,5 @@ def evidence_sig(order_status: str, items: List[Item]) -> str:
 
 def item_json(it: Item) -> dict:
     return {"item_id": it.item_id, "name": it.name, "qty": it.qty, "value": round(it.value or 0, 2),
-            "date": it.date.isoformat() if it.date else None, "canon": it.canon, "conf": it.conf, "status": it.status,
+            "date": it.date.isoformat() if it.date else None, "canon": " + ".join(it.canons) or it.canon, "conf": it.conf, "status": it.status,
             "coverage": round(it.coverage, 3), "reasons": it.reasons, "pieces": it.used}
