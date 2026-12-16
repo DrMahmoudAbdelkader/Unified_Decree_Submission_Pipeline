@@ -359,7 +359,10 @@ class LocalRegistry:
     def reset_receipts(self, rids):
         for r in rids:
             x = self.receipts.get(f'{self.site}|{r}')
-            if x: x['receipt_value'] = None; x['items_count'] = None
+            if x:
+                x['receipt_value'] = None; x['items_count'] = None
+                d = self.decrees.get(f"{self.site}|{x.get('decree_number')}")
+                if d: d['sig'] = None
     def stale_receipts(self, final_statuses, before, limit, prone=None):
         """prone: None = every editable receipt | True = only returned ones (status R*) | False = only the others"""
         c = [r for r in self.receipts.values() if (r.get('source_site') or 'new') == self.site and not r.get('removed_at') and (r.get('status') or '') not in final_statuses
@@ -414,8 +417,14 @@ class SupabaseRegistry:
     def upsert_decrees(self, rows): self._upsert('audit_sf_decree_state', 'source_site,decree_number', [{**r, 'source_site': self.site} for r in rows])
     def reset_receipts(self, rids):
         """self-heal: forget the stored total of receipts the ledger does not match, so the next run reads them again (PATCH only touches existing rows)"""
+        decrees = set()
         for c in chunks([str(r) for r in rids], 80):
+            decrees |= {x['decree_number'] for x in self.s._req('GET', f'audit_sf_receipts?select=decree_number&source_site=eq.{self.site}&receipt_id=in.(' + ','.join(c) + ')').json()}
             self.s._req('PATCH', f'audit_sf_receipts?source_site=eq.{self.site}&receipt_id=in.(' + ','.join(c) + ')', data=json.dumps({'receipt_value': None, 'items_count': None}),
+                        headers={'Prefer': 'return=minimal'})
+        # without this the decree is skipped as 'unchanged' and the queued receipts are not read again for days
+        for c in chunks(sorted(d for d in decrees if d), 80):
+            self.s._req('PATCH', f'audit_sf_decree_state?source_site=eq.{self.site}&decree_number=in.(' + ','.join(c) + ')', data=json.dumps({'sig': None}),
                         headers={'Prefer': 'return=minimal'})
     def stale_receipts(self, final_statuses, before, limit, prone=None):
         """prone: None = every editable receipt | True = only returned ones (status R*) | False = only the others"""
@@ -590,6 +599,8 @@ def investigate(smc, items_todo, ctx):
         if d is None:
             ctx.errors.append({'receipt_id': rid, 'decree_number': decree, 'why': 'page not readable'}); continue
         pid = d['patient_id'] or meta.get('patient_id') or ''
+        if not d['items'] and (rec.get('value') or 0) > 0.5:      # has a total but no parsed rows: keep the stored lines, read again later
+            ctx.log(f"   WARNING receipt {rid} (decree {decree}): total {rec['value']:,.2f} but no item rows were read - stored lines kept"); continue
         if not d['items']:        # a readable receipt that simply has no item rows yet: remembered (items 0), not an error, retried when its total changes
             info[rid] = {'patient_id': pid, 'items': 0, 'sum': 0.0, 'note': 'receipt page has no item rows'}; continue
         s = round(sum(i['Price'] for i in d['items']), 2); note = ''
@@ -692,6 +703,9 @@ def process_chunk(ctx, smc, store, reg, chunk):
     if not lists: return
     recent_from = (ctx.today - dt.timedelta(days=ctx.backfill_days)).isoformat()
     if ctx.plan_only: return
+    # a receipt queued again by self-heal (known, stored total cleared) is not a new purchase: log it only if its lines really change
+    plan = [(d, m, rec, 'EDITED', regrows[rec['receipt_id']].get('items_value')) if act == 'NEW' and rec['receipt_id'] in regrows else (d, m, rec, act, old)
+            for d, m, rec, act, old in plan]
     df, info = investigate(smc, todo, ctx)
     read_rids = list(info)
     removed_rids = [rec['receipt_id'] for _, _, rec, a, _ in plan if a == 'REMOVED']
