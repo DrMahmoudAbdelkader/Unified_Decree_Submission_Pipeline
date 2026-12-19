@@ -906,7 +906,7 @@ def connect(a, ctx):
     if not smc.login_retry(a.login_attempts): ctx.fatal = f'SMC login failed for the {a.site} site ({base}) after {a.login_attempts} attempts - check the account / password / address.'
     return smc
 
-def select_decrees(a, ctx, smc, reg):
+def select_decrees(a, ctx, smc, reg, store=None):
     """cards -> decrees; a decree whose card row is unchanged since its last look (and looked at < deep-days ago) is skipped without a single extra request."""
     cards = scan_cards(smc, a, ctx)
     decrees = list(cards)[:a.limit_decrees] if a.limit_decrees else list(cards)
@@ -917,7 +917,7 @@ def select_decrees(a, ctx, smc, reg):
         s = ds.get(d)
         if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped.append(d); continue
         todo.append((d, cards[d]))
-    rule_rows = rules_receipts(store, reg, set(a.final_statuses), a.rule_reread_max, ctx.log) if a.rule_reread_max > 0 else []
+    rule_rows = rules_receipts(store, reg, set(a.final_statuses), a.rule_reread_max, ctx.log) if (store is not None and a.rule_reread_max > 0) else []
     if a.reread_max > 0 or a.reread_max_returned > 0 or rule_rows:        # editable receipts not read for a while (+ receipts a new notes rule applies to): their decree is checked even if its card row is unchanged
         fin = set(a.final_statuses)
         before = (ctx.today - dt.timedelta(days=a.reread_days)).isoformat()
@@ -1018,7 +1018,7 @@ def run_plan(a, ctx, smc, store, reg, t0):
             if remember and clean and ctx.write: reg.upsert_decrees(clean); reg.commit()      # fully matching decrees are remembered: tomorrow they cost nothing
             ctx.log(f'   … {sum(ctx.count.values()):,} receipts compared | ' + ', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())) + f' | decrees with work: {len(work)}')
     try:
-        decrees, todo, skipped = select_decrees(a, ctx, smc, reg)
+        decrees, todo, skipped = select_decrees(a, ctx, smc, reg, store)
         decide_all(todo, True)
         decide_all(departed_decrees(a, ctx, reg, decrees), False)
     except FetchFailed as e:
@@ -1121,7 +1121,7 @@ def run(a, smc=None, store=None, reg=None):
 
     todo, skipped_ds, status, err = [], [], 'ok', None
     try:
-        decrees, todo, skipped_ds = select_decrees(a, ctx, smc, reg)
+        decrees, todo, skipped_ds = select_decrees(a, ctx, smc, reg, store)
         for c in chunks(todo, a.chunk):
             process_chunk(ctx, smc, store, reg, c)
             ctx.log(f'   … {sum(ctx.count.values()):,} receipts looked at so far | ' + ', '.join(f'{k} {v}' for k, v in sorted(ctx.count.items())))
