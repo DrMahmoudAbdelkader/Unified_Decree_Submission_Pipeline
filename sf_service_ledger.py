@@ -4,7 +4,7 @@ import re, datetime as dt
 import pandas as pd
 
 AR = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-PARSER_VERSION = 'v2.1-2026-12-16'     # stored with every reviewed line
+PARSER_VERSION = 'v2.2-2026-12-19'     # stored with every reviewed line
 WINDOW_DAYS = 92                    # extra dates must lie within ~3 months of the main dispensing date
 UNIT_AFTER = re.compile(r'^\s*(?:vial|amp|tab|cap|ml|mg|mcg|iu|cc|gm|g\b|مل|ملجم|جم|امبول|أمبول|فيال|قرص|حقن|شريط|\*|x\b)', re.I)
 QTY_TOK = re.compile(r'عدد\s*(\d+(?:\.\d+)?)\s*\(\s*(\d{1,4})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(\d{2,4}))?\s*\)')
@@ -92,10 +92,30 @@ def _year(y):
     y = int(y)
     return y if (y < 100 or 2000 <= y <= 2100) else None
 
-def analyse(note, main):
+# ── note rules (a person decides ONCE for a whole family of notes) ───────────────────────────────────────────
+# shape = the note with every number replaced by '#', e.g. "3/5 مره" and "21/6 مره" share the shape "#/# مره".
+#   'ignore' : notes of this shape contain NO dispensing dates (doses, frequencies)      -> the line stays on its main date
+#   'dates'  : every d/m token of this shape IS a date, even one the parser would skip as a dose   (1/2-type fractions stay doses)
+# A line-level override (sfi_set_override) always wins over a rule; a rule wins over the parser.
+NOTE_RULES = {}
+RULE_ACTIONS = ('ignore', 'dates')
+def note_shape(note):
+    if note is None or (isinstance(note, float) and pd.isna(note)): return ''
+    # explicit ASCII classes (not \d / \s) so the SQL function sfi_note_shape() gives the identical result
+    return re.sub(r'[ \t\n\f\v]+', ' ', re.sub(r'[0-9]+', '#', _clean(note))).strip(' ').lower()
+def set_note_rules(d):
+    NOTE_RULES.clear(); NOTE_RULES.update({k: v for k, v in (d or {}).items() if v in RULE_ACTIONS and k})
+def rule_for(note): return NOTE_RULES.get(note_shape(note)) if NOTE_RULES else None
+
+def analyse(note, main, force=None):
     """-> {'kind': none|qty|dates|rejected, 'toks': [(date, qty|None)], 'flags': set()}"""
     out = {'kind': 'none', 'toks': [], 'flags': set()}
     if note is None or (isinstance(note, float) and pd.isna(note)): return out
+    if force is None:
+        rule = rule_for(note)
+        if rule == 'ignore': out['flags'].add('rule_ignored'); return out
+        if rule == 'dates':
+            out = analyse(note, main, force=True); out['flags'].add('rule_dates'); return out
     s = _clean(note); fl = out['flags']; today = dt.date.today()
     def ok(d):
         if d is None: return False
@@ -139,11 +159,11 @@ def analyse(note, main):
             # (2) '22/6 * 23/6 * 24/6' - '*'/'x' between two date tokens is a separator, not a multiplication. Every other unit word (vial, mg, tab ...) is unchanged.
             is_label = bool(DAYWORD_AFTER.match(after)) and not fraction_like
             is_sep = bool(SEP_BEFORE_DATE.match(after)) and not fraction_like
-            if not (is_label or is_sep):
+            if not (is_label or is_sep or (force and not fraction_like)):
                 if not fraction_like and 1 <= a <= 31 and 1 <= b <= 12: fl.add('token_skipped_as_dose')   # could have been a date: visible in the quality review
                 continue
         if y is None and BEFORE_FRAC.search(s[max(0, m.start() - 6):m.start()]):
-            if not (SEP_AFTER_DATE.search(s[max(0, m.start() - 14):m.start()]) and not fraction_like):
+            if not (SEP_AFTER_DATE.search(s[max(0, m.start() - 14):m.start()]) and not fraction_like) and not (force and not fraction_like):
                 if not fraction_like and 1 <= a <= 31 and 1 <= b <= 12: fl.add('token_skipped_as_dose')
                 continue
         take(a, b, y)

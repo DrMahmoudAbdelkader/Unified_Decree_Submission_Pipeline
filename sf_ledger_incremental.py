@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sf_service_ledger import serial_to_date, parse_notes, analyse, allocate, _has, read_xlsb_sheet, PARSER_VERSION   # noqa: E402
+from sf_service_ledger import serial_to_date, parse_notes, analyse, allocate, _has, read_xlsb_sheet, PARSER_VERSION, rule_for, set_note_rules, note_shape   # noqa: E402
 import sf_sync_audit as audit   # noqa: E402
 
 LATE_DAYS_DEFAULT = 7
@@ -62,6 +62,8 @@ def _content_hash(k, a, b, c, u, x):
     parts = [_id(a), _id(b), str(c) if _has(c) else '', str(u) if _has(u) else '', str(x) if _has(x) else '']
     ov = OVERRIDES.get(k)
     if ov is not None: parts.append('OV:' + ';'.join(f'{d.isoformat()}={q}' for d, q in ov))     # only when an override exists: every other hash is unchanged
+    rl = rule_for(c) if _has(c) else None
+    if rl: parts.append('RL:' + rl)                                                           # only when a note rule applies: every other hash is unchanged
     return _h(*parts, n=16)
 
 def load_lines(frames):
@@ -157,6 +159,9 @@ class MemoryStore:
             if k in self.notes: self.notes[k]['removed_at'] = day
     def replace_diffs(self, site, rows): self.diffs[site] = list(rows)
     def load_overrides(self): return {k: list(v) for k, v in self.overrides.items()}
+    def load_rules(self): return dict(getattr(self, 'rules', {}) or {})
+    def rules_detail(self): return list(getattr(self, 'rules_rows', []) or [])
+    def notes_with_text(self): return list(getattr(self, 'notes_rows', []) or [])
     def piece_dates(self, keys):
         z = self.lines[self.lines.line_key.isin(set(keys)) & self.lines.removed_at.isna()]
         out = {}
@@ -238,6 +243,15 @@ class SupabaseStore:
         for x in self._req('GET', 'audit_sf_notes_overrides?select=line_key,dates&active=eq.true&limit=5000').json():
             out[x['line_key']] = [(dt.date.fromisoformat(d['d']), d.get('q')) for d in (x.get('dates') or [])]
         return out
+    def rules_detail(self):
+        return self._req('GET', 'audit_sf_notes_rules?select=shape,action,updated_at&active=eq.true&limit=5000').json()
+    def load_rules(self): return {x['shape']: x['action'] for x in self.rules_detail()}
+    def notes_with_text(self):
+        out, off = [], 0
+        while True:
+            r = self._req('GET', f'audit_sf_line_notes?select=line_key,receipt_id,notes&removed_at=is.null&notes=not.is.null&order=line_key.asc&limit=1000&offset={off}').json()
+            out += r; off += len(r)
+            if len(r) < 1000: return out
     def piece_dates(self, keys):
         out = {}; keys = list(keys)
         for i in range(0, len(keys), 60):

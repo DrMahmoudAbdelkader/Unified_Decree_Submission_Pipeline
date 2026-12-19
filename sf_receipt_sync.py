@@ -367,6 +367,9 @@ class LocalRegistry:
                 x['receipt_value'] = None; x['items_count'] = None
                 d = self.decrees.get(f"{self.site}|{x.get('decree_number')}")
                 if d: d['sig'] = None
+    def receipts_for_rules(self, ids):
+        ids = {str(x) for x in ids}
+        return [r for r in self.receipts.values() if str(r.get('receipt_id')) in ids and (r.get('source_site') or 'new') == self.site and not r.get('removed_at')]
     def stale_receipts(self, final_statuses, before, limit, prone=None):
         """prone: None = every editable receipt | True = only returned ones (status R*) | False = only the others"""
         c = [r for r in self.receipts.values() if (r.get('source_site') or 'new') == self.site and not r.get('removed_at') and (r.get('status') or '') not in final_statuses
@@ -435,6 +438,12 @@ class SupabaseRegistry:
         for c in chunks(sorted(d for d in decrees if d), 80):
             self.s._req('PATCH', f'audit_sf_decree_state?source_site=eq.{self.site}&decree_number=in.(' + ','.join(c) + ')', data=json.dumps({'sig': None}),
                         headers={'Prefer': 'return=minimal'})
+    def receipts_for_rules(self, ids):
+        out, ids = [], list(ids)
+        for i in range(0, len(ids), 60):
+            out += self.s._req('GET', 'audit_sf_receipts?select=receipt_id,decree_number,patient_id,status,last_investigated&removed_at=is.null&source_site=eq.' + self.site
+                                      + '&receipt_id=in.(' + ','.join(str(x) for x in ids[i:i + 60]) + ')').json()
+        return out
     def stale_receipts(self, final_statuses, before, limit, prone=None):
         """prone: None = every editable receipt | True = only returned ones (status R*) | False = only the others"""
         fin = ','.join(f'"{x}"' for x in sorted(final_statuses)) or '""'
@@ -564,6 +573,29 @@ def write_snapshot(store, snap, ctx, state_dir='sf_state'):
         ctx.log(f"SNAPSHOT [{ctx.site}] saved for {snap['snapshot_date']} (hospital {snap['hospital_id']})")
     except Exception as e:
         ctx.log(f'WARNING: snapshot could not be saved ({str(e)[:200]})')
+
+
+def rules_receipts(store, reg, final, limit, log=print):
+    """Receipts that a notes rule applies to and that were last read BEFORE the rule was saved -> re-read so the rule takes effect.
+    Editable receipts only (a final/M1 receipt is never read again); `limit` per run, oldest first. Stateless: once a receipt is re-read its
+    last_investigated is newer than the rule, so it drops out by itself."""
+    try:
+        rules = {x['shape']: x for x in store.rules_detail() if x.get('shape')}
+        if not rules: return []
+        by_rec = {}                                           # receipt_id -> newest updated_at of a rule that applies to one of its lines
+        for n in store.notes_with_text():
+            r = rules.get(L.note_shape(n.get('notes')))
+            if r and n.get('receipt_id') is not None:
+                by_rec[str(n['receipt_id'])] = max(by_rec.get(str(n['receipt_id']), ''), str(r['updated_at']))
+        if not by_rec: return []
+        rows = reg.receipts_for_rules(by_rec)
+        todo = [r for r in rows if str(r.get('status') or '') not in final and str(r.get('last_investigated') or '') < by_rec[str(r['receipt_id'])]]
+        fixed = [r for r in rows if str(r.get('status') or '') in final and str(r.get('last_investigated') or '') < by_rec[str(r['receipt_id'])]]
+        todo.sort(key=lambda r: str(r.get('last_investigated') or ''))
+        if todo or fixed: log(f'NOTES RULES: {len(todo)} editable receipt(s) to re-read (cap {limit})' + (f', {len(fixed)} final receipt(s) cannot be re-read (apply a line correction if needed)' if fixed else ''))
+        return todo[:limit]
+    except Exception as e:
+        log(f'WARNING: notes rules re-read skipped ({type(e).__name__}: {str(e)[:150]})'); return []
 
 
 # ═════════════════════════════ decisions (pure) ═════════════════════════════
@@ -885,13 +917,15 @@ def select_decrees(a, ctx, smc, reg):
         s = ds.get(d)
         if (not a.deep) and s and s.get('sig') == cards[d]['sig'] and str(s.get('checked_at') or '') >= horizon: skipped.append(d); continue
         todo.append((d, cards[d]))
-    if a.reread_max > 0 or a.reread_max_returned > 0:                    # editable receipts not read for a while: their decree is checked even if its card row is unchanged
+    rule_rows = rules_receipts(store, reg, set(a.final_statuses), a.rule_reread_max, ctx.log) if a.rule_reread_max > 0 else []
+    if a.reread_max > 0 or a.reread_max_returned > 0 or rule_rows:        # editable receipts not read for a while (+ receipts a new notes rule applies to): their decree is checked even if its card row is unchanged
         fin = set(a.final_statuses)
         before = (ctx.today - dt.timedelta(days=a.reread_days)).isoformat()
         before_ret = (ctx.today - dt.timedelta(days=a.reread_days_returned)).isoformat()
         stale = []
         if a.reread_max_returned > 0: stale += reg.stale_receipts(fin, before_ret, a.reread_max_returned, prone=True)       # returned to the hospital: the receipts most likely to be corrected
         if a.reread_max > 0: stale += reg.stale_receipts(fin, before, a.reread_max, prone=False)
+        stale += [r for r in rule_rows if r['receipt_id'] not in {x['receipt_id'] for x in stale}]
         ctx.recheck = {r['receipt_id'] for r in stale}
         stale_dec = {r['decree_number'] for r in stale}
         have = {d for d, _ in todo}
@@ -1067,6 +1101,10 @@ def run(a, smc=None, store=None, reg=None):
             L.set_overrides(store.load_overrides())
             if L.OVERRIDES: ctx.log(f'   {len(L.OVERRIDES)} manual notes correction(s) in force')
         except Exception as e: ctx.log(f'WARNING: manual notes corrections could not be read ({str(e)[:120]}) - the parser result is used')
+        try:
+            L.set_note_rules(store.load_rules())
+            if L.NOTE_RULES: ctx.log(f'   {len(L.NOTE_RULES)} notes rule(s) in force')
+        except Exception as e: ctx.log(f'WARNING: notes rules could not be read ({str(e)[:120]}) - the parser result is used')
     plan = None
     if a.phase == 'work':
         with open(a.plan, encoding='utf-8') as fh: plan = json.load(fh)
@@ -1316,6 +1354,7 @@ def parse_args(argv=None):
     ap.add_argument('--reread-max', type=int, default=300, help='at most this many such re-reads per run and site (0 = off)')
     ap.add_argument('--reread-days-returned', type=int, default=2, help='a RETURNED receipt (status R*, sent back to the hospital for correction) is re-read after this many days - they are the ones most likely to be edited')
     ap.add_argument('--reread-max-returned', type=int, default=400, help='at most this many returned-receipt re-reads per run and site, on top of --reread-max (0 = off)')
+    ap.add_argument('--rule-reread-max', type=int, default=300, help='max receipts re-read per run because a notes rule was saved/changed (0 = off)')
     ap.add_argument('--no-snapshot', dest='snapshot', action='store_false', help='do not write the daily dashboard snapshot (audit_smc_snapshots)')
     ap.add_argument('--no-departed', action='store_true', help='do not follow receipts that left the cards')
     ap.add_argument('--max-departed', type=int, default=200)
