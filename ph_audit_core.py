@@ -1,0 +1,59 @@
+"""Pharmacy audit - pure matching logic (no network, no files). Used by ph_audit_run.py and unit-tested in tests/test_ph_audit_core.py.
+
+IDEA  Per patient and medication, walk the time line: every dispensing adds its VALUE to a running 'dispensed' total, every State Fund billed line adds
+its value to a running 'billed' total - but a bill is already counted 14 days BEFORE its service date (a bill may follow the dispensing by up to 14 days).
+A dispensing is covered when billed >= dispensed (5 % short-fall tolerated per event). Whatever is not covered is UNBILLED.
+Because the totals run, one bill for two months of tablets covers both months and one bill is never used twice (no double counting).
+A dispensing covered only when the bill window is stretched to 60 days is REVIEW, not unbilled.
+Value (qty x price) is compared, not quantity, so vial / mg / pack unit differences between the pharmacy and the billing staff cannot create false findings."""
+import re
+import numpy as np
+import pandas as pd
+
+WINDOW, REVIEW_WINDOW, TOL, THRESHOLD = 14, 60, 0.05, 200.0
+STOP = set('MG ML MCG G GM IU L TABLET TABLETS TAB TABS CAPSULE CAPSULES CAP CAPS VIAL VIALS AMPOULE AMPOULES AMP AMPS INJ INJECTION INJECTIONS SYRINGE SYRINGES SOLUTION INFUSION IV I V ORAL '
+           'SYRUP SUSPENSION CREAM BAG BOTTLE OINTMENT DROPS PRE FILLED PEN S C SR XR FILM COATED SUPPOSITORY PRICE PACK OF X FOR USE POWDER SOLN ORAL ML DISPERSIBLE'.split())
+
+def tokens(text):
+    return [t for t in re.findall(r'[A-Z]+', str(text).upper().replace('+', ' ')) if t not in STOP and len(t) > 1]
+
+def med_key(unique_name):
+    """'SULFMETHOXAZOLE+TRIMETHOPRIME TABLETS' -> 'SULFMETHOXAZOLE TRIMETHOPRIME' ; 'SODIUM CHLORIDE 0.9% 100 ml' -> 'SODIUM CHLORIDE' ; '' -> None"""
+    t = tokens(unique_name)[:3]
+    return ' '.join(t) if t else None
+
+def map_billed_names(names, keys, manual=None):
+    """billed item name -> medication key. A key matches when ALL its words occur as whole words of the billed name; the key with the most words wins
+    (GLUCOSE SODIUM beats GLUCOSE). Nothing is guessed from similar spelling: misspelt / brand names stay unmapped and are listed for a person to map once."""
+    manual = manual or {}; kt = [(k, set(k.split())) for k in sorted(set(k for k in keys if k), key=lambda k: -len(k.split()))]
+    out = {}
+    for n in names:
+        if n in manual: out[n] = manual[n]; continue
+        w = set(tokens(n)); hit = next((k for k, ks in kt if ks <= w), None); out[n] = hit
+    return out
+
+def compute(disp, billed, window=WINDOW, review_window=REVIEW_WINDOW, tol=TOL):
+    """disp: nid, med_key, date, value, quantity, pharmacy ;  billed: nid, med_key, date, value  ->  one row per dispensing event with unbilled / review value"""
+    d = disp.assign(kind=1, t=pd.to_datetime(disp.date)); d['v'] = d.value.astype(float)
+    def run(w):
+        b = billed.assign(kind=0, t=pd.to_datetime(billed.date) - pd.Timedelta(days=w)); b['v'] = b.value.astype(float)
+        keys = set(zip(d.nid, d.med_key)); b = b[pd.Series([k in keys for k in zip(b.nid, b.med_key)], index=b.index, dtype=bool)]
+        tl = pd.concat([b[['nid', 'med_key', 't', 'kind', 'v']].assign(pos=-1), d[['nid', 'med_key', 't', 'kind', 'v']].assign(pos=d.index)], ignore_index=True)
+        tl = tl.sort_values(['nid', 'med_key', 't', 'kind'], kind='stable')          # a bill dated on the same day counts first
+        g = tl.groupby(['nid', 'med_key'], sort=False)
+        tl['D'] = (tl.v * tl.kind).groupby([tl.nid, tl.med_key], sort=False).cumsum(); tl['B'] = (tl.v * (1 - tl.kind)).groupby([tl.nid, tl.med_key], sort=False).cumsum()
+        e = tl[tl.kind == 1].copy(); gap = e.D - e.B
+        gap = gap.where(gap > tol * e.v, 0.0)                           # short by <= 5 % of this dispensing: covered (pack rounding)
+        e['unb'] = np.minimum(e.v, np.maximum(0.0, gap)); return e.set_index('pos').unb
+    u14, u60 = run(window), run(review_window)
+    out = d.copy(); out['unbilled'] = u14.reindex(out.index).fillna(0.0).round(2); out['review'] = (u14 - u60).clip(lower=0).reindex(out.index).fillna(0.0).round(2)
+    out['unbilled'] = np.minimum(out.unbilled, out.v); return out.drop(columns=['kind', 't', 'v'])
+
+def findings(events, billed, threshold=THRESHOLD):
+    """aggregate events per patient + medication; a finding needs unbilled value above the threshold (cumulative per patient and medication)."""
+    g = events.groupby(['nid', 'med_key']).agg(patient_name=('patient_name', 'last'), patient_code=('patient_code', 'last'), pharmacies=('pharmacy', lambda s: ', '.join(sorted(set(s)))),
+        first_date=('date', 'min'), last_date=('date', 'max'), dispensed_value=('value', 'sum'), unbilled_value=('unbilled', 'sum'), review_value=('review', 'sum'),
+        unbilled_events=('unbilled', lambda s: int((s > 0).sum()))).reset_index()
+    bv = billed.groupby(['nid', 'med_key']).value.sum().rename('billed_value'); g = g.join(bv, on=['nid', 'med_key']); g['billed_value'] = g.billed_value.fillna(0.0)
+    for c in ('dispensed_value', 'unbilled_value', 'review_value', 'billed_value'): g[c] = g[c].round(2)
+    return g[g.unbilled_value > threshold].sort_values('unbilled_value', ascending=False).reset_index(drop=True)
