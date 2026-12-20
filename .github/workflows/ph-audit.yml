@@ -1,0 +1,38 @@
+# Place at: .github/workflows/ph-audit.yml
+# Pharmacy audit: dispensings (imported in the app) vs State Fund receipts. DB only (no SMC login) -> a few minutes.
+#   WHEN IT RUNS   1. right after the nightly "SF receipts sync" finishes (receipts are fresh)   2. every 3 hours: picks up a request made by the module
+#                  (an import, a new item mapping, or the button "مطابقة الآن")   3. manually from the Actions tab
+#   SAFE: one run at a time; writes only pha_* tables; refuses to run when its inputs look empty; reviewers' decisions are never overwritten.
+name: Pharmacy audit
+
+on:
+  workflow_run:
+    # must equal the first line "name:" of sf-receipts-sync.yml EXACTLY
+    workflows: ["SF receipts sync (dashboard -> ledger, daily, NEW then OLD site, parallel sessions per site)"]
+    types: [completed]
+  schedule:
+    - cron: "20 */3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: pharmacy-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --disable-pip-version-check --quiet requests pandas numpy
+      - name: Unit tests - a broken rule must never write findings
+        run: python -m unittest tests.test_ph_audit_core tests.test_ph_audit_run
+      - name: Match dispensings against the saved receipts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PHA_TRIGGER: ${{ github.event_name }}
+        run: python ph_audit_run.py
