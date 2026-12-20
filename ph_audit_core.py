@@ -19,6 +19,7 @@ def tokens(text):
 
 def med_key(unique_name):
     """'SULFMETHOXAZOLE+TRIMETHOPRIME TABLETS' -> 'SULFMETHOXAZOLE TRIMETHOPRIME' ; 'SODIUM CHLORIDE 0.9% 100 ml' -> 'SODIUM CHLORIDE' ; '' -> None"""
+    if not isinstance(unique_name, str): return None            # a missing Unique Name (NaN / None) must never become the key 'NAN' / 'NONE'
     t = tokens(unique_name)[:3]
     return ' '.join(t) if t else None
 

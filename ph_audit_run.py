@@ -38,7 +38,7 @@ class Rest:
 def load_inputs(db, log=print):
     disp = pd.DataFrame(db.get_all('pha_dispensings?select=id,patient_code,national_id,patient_name,unique_name,quantity,disp_date,pharmacy,total', keyset='id'))
     mp = pd.DataFrame(db.get_all('pharmacy_patient_code_mapping?select=patient_code,patient_id,national_id_raw', keyset=None))
-    pt = pd.DataFrame(db.get_all('patients?select=id,national_id', keyset='id')) if len(mp) else pd.DataFrame(columns=['id', 'national_id'])
+    pt = pd.DataFrame(db.get_all('patients?select=id,national_id,bconnect_id', keyset='id'))      # bconnect_id = the pharmacy system's own patient code
     billed, d0, d1 = [], disp.disp_date.min() if len(disp) else None, disp.disp_date.max() if len(disp) else None
     if len(disp):
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
@@ -56,8 +56,13 @@ def prepare(disp, mp, pt, billed, manual):
         for r in mp.itertuples():
             n = pid2n.get(str(r.patient_id)) or str(r.national_id_raw or '')
             if NID.match(n or ''): code2nid[str(r.patient_code).strip()] = n
+    if len(pt) and 'bconnect_id' in pt:                      # the patients table itself maps B-Connect code -> patient (a code the mapping table lacks is still found)
+        for c, n in zip(pt.bconnect_id, pt.national_id):
+            c, n = str(c or '').strip(), str(n or '')
+            if c and c.lower() not in ('nan', 'none') and NID.match(n): code2nid.setdefault(re.sub(r'\.0$', '', c), n)
     d = disp.copy(); d['nid'] = [n if isinstance(n, str) and NID.match(n) else code2nid.get(str(c).strip()) for n, c in zip(d.national_id, d.patient_code)]
     st['unidentified_lines'] = int(d.nid.isna().sum()); d = d[d.nid.notna()]
+    st['no_unique_name_lines'] = int(d.unique_name.isna().sum() + (d.unique_name.astype(str).str.strip() == '').sum())    # raw-built rows whose item is not in the catalogue yet
     d['med_key'] = d.unique_name.map(C.med_key); st['no_key_lines'] = int(d.med_key.isna().sum()); d = d[d.med_key.notna()]
     d['value'] = pd.to_numeric(d.total, errors='coerce'); st['unpriced_lines'] = int(d.value.isna().sum()); d = d[d.value.notna() & (d.value > 0)]
     d = d.rename(columns={'disp_date': 'date'}); d['quantity'] = pd.to_numeric(d.quantity, errors='coerce')
