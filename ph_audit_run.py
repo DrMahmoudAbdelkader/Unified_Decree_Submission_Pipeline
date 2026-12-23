@@ -1,6 +1,6 @@
 """Pharmacy audit runner (DB only, no SMC login). Reads pha_dispensings + audit_sf_service_lines, writes pha_findings / pha_events / pha_billed_item_map / pha_med_keys.
 Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY. Safe: never wipes findings when its inputs look empty; review marks (status / note) are never touched."""
-import os, re, sys, json, math, time, datetime as dt
+import os, re, sys, json, math, time, hashlib, datetime as dt
 from urllib.parse import quote
 import numpy as np
 import pandas as pd
@@ -213,6 +213,48 @@ def preflight(db, log=print):
         if gone: gaps.append(f'{t}: missing column(s) {", ".join(gone)}')
     if gaps: raise RuntimeError('schema mismatch - ' + ' | '.join(gaps))
 
+# ───── incremental matching: a (patient, medication) pair is matched again only when something it depends on changed ─────
+def rules_version():
+    return hashlib.sha256(b''.join(open(p, 'rb').read() for p in (C.__file__, __file__))).hexdigest()
+
+def pair_prints(d, b, rules):
+    """{(nid, med_key): fingerprint of every dispensing and billed line of that pair}"""
+    sig = {}
+    for r in d[['nid', 'med_key', 'id', 'date', 'value', 'quantity', 'pharmacy', 'patient_name', 'patient_code', 'cat']].itertuples(index=False, name=None):
+        sig.setdefault(r[:2], []).append('|'.join(map(str, r[2:])))
+    for r in b[['nid', 'med_key', 'date', 'value']].itertuples(index=False, name=None):
+        if r[:2] in sig: sig[r[:2]].append(f'B|{r[2]}|{r[3]}')
+    return {k: hashlib.sha1('\n'.join([rules] + sorted(v)).encode()).hexdigest() for k, v in sig.items()}
+
+def load_state(db):
+    """what the last successful run saw and concluded; None when the table does not exist (then every run is a full one)"""
+    try: rows = db.get_all('pha_pair_state?select=national_id,med_key,fp,res', keyset=('national_id', 'med_key'))
+    except KeyError: return None
+    except ApiError as ex:
+        if 'PGRST205' in str(ex) or 'HTTP 404' in str(ex): return None
+        raise
+    return {(r['national_id'], r['med_key']): r for r in rows}
+
+def match_changed(d, b, state, fps):
+    """match only the changed pairs (with their FULL history: running totals); reuse the saved result of all others -> events, changed pairs"""
+    dirty = {k for k, f in fps.items() if (state.get(k) or {}).get('fp') != f}
+    unb, rev = {}, {}
+    for k, row in state.items():
+        if k in fps and k not in dirty:
+            for i, (u, v) in (row.get('res') or {}).items(): unb[int(i)], rev[int(i)] = u, v
+    if dirty:
+        todo = C.compute(d[[p in dirty for p in zip(d.nid, d.med_key)]], b[[p in dirty for p in zip(b.nid, b.med_key)]])
+        unb.update(zip(todo.id.astype(int), todo.unbilled)); rev.update(zip(todo.id.astype(int), todo.review))
+    ids = d.id.astype(int)
+    return d.assign(unbilled=[float(unb.get(i, 0.0)) for i in ids], review=[float(rev.get(i, 0.0)) for i in ids]), dirty
+
+def by_patient(pairs):
+    """-> PostgREST filters, one per patient"""
+    g = {}
+    for n, k in pairs: g.setdefault(n, []).append(k)
+    for n, ks in g.items():
+        yield f"national_id=eq.{n}&med_key=in.({quote(','.join(chr(34) + k + chr(34) for k in sorted(ks)), safe=',')})"
+
 def run(db, trigger='schedule', log=print):
     runs = db.get_all('pha_runs?select=id,status,started_at,requested_at&order=id.desc&limit=1', keyset=None)[:1]
     cur = runs[0] if runs and runs[0]['status'] == 'requested' else None
@@ -239,7 +281,18 @@ def run(db, trigger='schedule', log=print):
         if not sf: log('WARNING: audit_sf_receipts returned no national ids - State Fund patients are recognised only through their billed drug lines')
         d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual, sf, keep)
         if d.empty: raise RuntimeError('no dispensing line belongs to a patient with State Fund receipts - check that the dispensing data carries national ids (existing findings kept)')
-        ev = C.compute(d, b); fi = C.enrich_findings(C.findings(ev, b), ev, b, keep['cat_by_nid'])
+        state = None if isinstance(db, Sample) else load_state(db)
+        if state is None:
+            ev, fps, dirty, removed, full = C.compute(d, b), {}, set(), set(), True
+            dirty = set(zip(d.nid, d.med_key))
+        else:
+            fps = pair_prints(d, b, rules_version())
+            ev, dirty = match_changed(d, b, {} if os.environ.get('PHA_FORCE') == 'true' else state, fps)
+            removed = set(state) - set(fps)
+            full = not state or os.environ.get('PHA_FORCE') == 'true' or len({n for n, _ in dirty | removed}) > 500      # many changes: rewriting everything is faster
+        fi = C.enrich_findings(C.findings(ev, b), ev, b, keep['cat_by_nid'])
+        st.update(pairs_total=int(len(set(zip(d.nid, d.med_key)))), pairs_matched=len(dirty), pairs_removed=len(removed))
+        log(f'matching {len(dirty)} changed pair(s), {len(removed)} removed, of {st["pairs_total"]}')
         st.update(categories=len(keep['categories']), events=int(len(ev)), findings=int(len(fi)), unbilled_value=float(fi.unbilled_value.sum()), review_value=float(fi.review_value.sum()), keys=len(keys))
         # mapping tables
         db.post('pha_billed_item_map', [{'item_name': n, 'med_key': k, 'source': 'auto', 'updated_at': now} for n, k in nmap.items() if n not in manual], on_conflict='item_name')
@@ -251,12 +304,26 @@ def run(db, trigger='schedule', log=print):
             db.delete(tb, flt); db.post(tb, sm[tb])
         # findings: computed columns only - status / note / reviewed_* stay as the reviewer left them
         rows = records(fi.rename(columns={'nid': 'national_id'}).assign(active=True, run_id=rid).astype({'first_date': str, 'last_date': str}))
+        if state is not None and (dirty or removed):        # if this run dies half way, these pairs are matched again next time
+            db.post('pha_pair_state', [{'national_id': n, 'med_key': k, 'fp': '', 'res': {}} for n, k in dirty | removed], on_conflict='national_id,med_key')
+        if not full: rows = [r for r in rows if (r['national_id'], r['med_key']) in dirty]
         db.post('pha_findings', rows, on_conflict='national_id,med_key')
-        db.patch('pha_findings', f'or=(run_id.is.null,run_id.neq.{rid})', {'active': False})
+        if full: db.patch('pha_findings', f'or=(run_id.is.null,run_id.neq.{rid})', {'active': False})
+        else:
+            for flt in by_patient((dirty | removed) - set(zip(fi.nid, fi.med_key))): db.patch('pha_findings', flt, {'active': False})
         pair = set(zip(fi.nid, fi.med_key)); e = ev[[p in pair for p in zip(ev.nid, ev.med_key)]]; e = e[(e.unbilled > 0) | (e.review > 0)]
-        db.delete('pha_events', 'id=gte.0')
+        if full: db.delete('pha_events', 'id=gte.0')
+        else:
+            for flt in by_patient(dirty | removed): db.delete('pha_events', flt)
+            e = e[[p in dirty for p in zip(e.nid, e.med_key)]]
         db.post('pha_events', [{'national_id': r.nid, 'med_key': r.med_key, 'disp_date': str(r.date)[:10], 'pharmacy': r.pharmacy, 'quantity': r.quantity, 'value': round(r.value, 2),
                                 'unbilled': r.unbilled, 'review': r.review} for r in e.itertuples()])      # post() turns NaN (e.g. a missing quantity / pharmacy) into null
+        if state is not None:                               # remember, only after every result was written
+            res = {}
+            for r in ev[(ev.unbilled > 0) | (ev.review > 0)].itertuples():
+                if (r.nid, r.med_key) in dirty: res.setdefault((r.nid, r.med_key), {})[str(int(r.id))] = [float(r.unbilled), float(r.review)]
+            db.post('pha_pair_state', [{'national_id': n, 'med_key': k, 'fp': fps[(n, k)], 'res': res.get((n, k), {})} for n, k in dirty], on_conflict='national_id,med_key')
+            for flt in by_patient(removed): db.delete('pha_pair_state', flt)
         db.patch('pha_runs', f'id=eq.{rid}', {'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'stats': st}); log('done', json.dumps(st)); return st
     except Exception as ex:
         try: db.patch('pha_runs', f'id=eq.{rid}', {'status': 'error', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'error': str(ex)[:900]})
