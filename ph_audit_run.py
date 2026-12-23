@@ -102,6 +102,38 @@ class Rest:
     def patch(self, table, filt, body): self._do('PATCH', f'{table}?{filt}', data=wire(body), headers={'Prefer': 'return=minimal'})
     def delete(self, table, filt): self._do('DELETE', f'{table}?{filt}')
 
+class Sample:
+    """TEST MODE: the same run on a few patients. Reads are real; NOTHING is written (rows are only converted to JSON, so a bad value still fails)."""
+    def __init__(self, db, n, log=print):
+        self.db, self.log = db, log
+        recent = db._do('GET', 'pha_dispensings?select=national_id&order=id.desc&limit=1000').json()
+        cand = list(dict.fromkeys(r['national_id'] for r in recent if NID.match(str(r.get('national_id') or ''))))[:200]
+        if not cand: raise RuntimeError('test mode: no national id in the latest dispensing lines')
+        hit = db._do('GET', f"audit_sf_service_lines?select=patient_id&cat=eq.drug&removed_at=is.null&patient_id=in.({','.join(cand)})&limit=1000").json()
+        billed = {str(r['patient_id']) for r in hit}
+        self.ids = ([c for c in cand if c in billed] or cand)[:n]
+        log(f'TEST MODE: {len(self.ids)} patient(s), nothing will be saved')
+    def check_full_query(self, a, b):
+        """two small pages of the FULL run's ledger query: its speed and its cursor are what the sample filter would otherwise hide"""
+        q = (f'audit_sf_service_lines?select=line_key,piece_no,service_date&cat=eq.drug&removed_at=is.null&service_date=gte.{a}&service_date=lte.{b}'
+             f"&order={','.join(c + '.asc' for c in LINE_KEY)}&limit=50")
+        t = time.time(); p = self.db._do('GET', q).json()
+        if p:
+            x = p[-1]; k = quote('"' + str(x['line_key']) + '"', safe=''); d = x['service_date']
+            self.db._do('GET', q + f"&service_date=gte.{d}&or=(service_date.gt.{d},and(service_date.eq.{d},line_key.gt.{k}),and(service_date.eq.{d},line_key.eq.{k},piece_no.gt.{x['piece_no']}))")
+        self.log(f'full-run ledger query: two pages in {time.time() - t:.1f}s')
+    def schema(self): return self.db.schema()
+    def get_all(self, path, keyset=None, page=1000):
+        tb, ids = path.split('?')[0], ','.join(self.ids)
+        if tb == 'pha_runs': return [{'id': 0}] if path.startswith('pha_runs?select=id&') else []
+        if tb == 'pha_dispensings': path += f'&national_id=in.({ids})'
+        if tb in ('audit_sf_service_lines', 'audit_sf_receipts'): path += f'&patient_id=in.({ids})'
+        t = time.time(); rows = self.db.get_all(path, keyset=keyset, page=page)
+        self.log(f'read {tb}: {len(rows)} rows in {time.time() - t:.1f}s'); return rows
+    def post(self, table, rows, on_conflict=None, batch=1000): wire(rows); self.log(f'would write {table}: {len(rows)} rows')
+    def patch(self, table, filt, body): wire(body)
+    def delete(self, table, filt): pass
+
 def load_inputs(db, log=print):
     disp = pd.DataFrame(db.get_all('pha_dispensings?select=id,patient_code,national_id,patient_name,unique_name,quantity,disp_date,pharmacy,total', keyset='id'))
     mp = pd.DataFrame(db.get_all('pharmacy_patient_code_mapping?select=patient_code,patient_id,national_id_raw', keyset=None))
@@ -109,6 +141,7 @@ def load_inputs(db, log=print):
     billed, d0, d1 = [], disp.disp_date.min() if len(disp) else None, disp.disp_date.max() if len(disp) else None
     if len(disp):
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
+        if hasattr(db, 'check_full_query'): db.check_full_query(a.date(), b.date())
         billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,item_name,service_date,value&cat=eq.drug&removed_at=is.null'
                             f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}', keyset=LINE_KEY)
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
@@ -228,4 +261,6 @@ def run(db, trigger='schedule', log=print):
 
 if __name__ == '__main__':
     if not os.environ.get('SUPABASE_URL') or not os.environ.get('SUPABASE_SERVICE_ROLE_KEY'): sys.exit('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set')
-    run(Rest(), os.environ.get('PHA_TRIGGER', 'schedule'))
+    n = int(os.environ.get('PHA_SAMPLE') or 0)
+    if n > 0: run(Sample(Rest(), min(n, 50)), 'test')
+    else: run(Rest(), os.environ.get('PHA_TRIGGER', 'schedule'))
