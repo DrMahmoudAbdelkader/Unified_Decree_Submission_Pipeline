@@ -18,6 +18,10 @@ on:
         description: "TEST: number of patients (e.g. 5). Saves nothing. Leave empty for a full run."
         required: false
         default: ""
+      force:
+        description: "Run the full audit even if nothing changed"
+        type: boolean
+        default: false
 
 concurrency:
   group: pharmacy-audit${{ github.event.inputs.sample && '-test' || '' }}
@@ -29,17 +33,38 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install --disable-pip-version-check --quiet requests pandas numpy
-      - name: Unit tests - a broken rule must never write findings
-        run: python -m unittest tests.test_ph_audit_core tests.test_ph_audit_run
-      - name: Match dispensings against the saved receipts
+      - name: Did anything change?
+        id: gate
+        if: ${{ !github.event.inputs.sample }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          PHA_TRIGGER: ${{ github.event_name }}
+          PHA_FORCE: ${{ github.event.inputs.force }}
+        run: python3 pha_gate.py check
+      - uses: actions/setup-python@v5
+        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+        with:
+          python-version: "3.11"
+      - run: pip install --disable-pip-version-check --quiet requests pandas numpy
+        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+      - name: Unit tests - a broken rule must never write findings
+        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+        run: python -m unittest tests.test_ph_audit_core tests.test_ph_audit_run
+      - name: Match dispensings against the saved receipts
+        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PHA_TRIGGER: ${{ github.event_name == 'schedule' && 'workflow_dispatch' || github.event_name }}
           PHA_SAMPLE: ${{ github.event.inputs.sample }}
           PHA_SINGLE: "1"
+          PHA_FORCE: ${{ github.event.inputs.force }}
         run: python ph_audit_run.py
+      - name: Remember what was audited
+        if: ${{ !github.event.inputs.sample && steps.gate.outputs.changed == 'true' }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          FP: ${{ steps.gate.outputs.fp }}
+          STARTED: ${{ steps.gate.outputs.started }}
+        run: python3 pha_gate.py commit
