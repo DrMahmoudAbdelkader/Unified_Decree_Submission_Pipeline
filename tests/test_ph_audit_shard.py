@@ -23,7 +23,18 @@ class Db:
             if op == 'gte' and str(x) < v: return False
             if op == 'lte' and str(x) > v: return False
         return True
+    sql_function = True                       # False = the migration pha_plan_facts.sql was not run yet
+    def rpc(s, fn, body=None):
+        """what supabase/pha_plan_facts.sql returns"""
+        if fn != 'pha_plan_facts' or not s.sql_function: raise R.ApiError('POST rpc/pha_plan_facts -> HTTP 404: {"code":"PGRST202","message":"Could not find the function"}')
+        d, pairs = s.t['pha_dispensings'], {}
+        for r in d:
+            k = (r.get('national_id') or None, (r.get('patient_code') or '').strip() or None); pairs[k] = pairs.get(k, 0) + 1
+        dates = sorted(r['disp_date'] for r in d)
+        return {'pairs': [[n, c, k] for (n, c), k in pairs.items()], 'names': sorted({r['unique_name'] for r in d if r.get('unique_name') is not None}), 'd0': dates[0] if dates else None, 'd1': dates[-1] if dates else None,
+                'lines': len(d), 'sf': sorted({re.sub(r'\\D', '', str(r['patient_id'])) for r in s.t['audit_sf_receipts'] if r.get('patient_id') and not r.get('removed_at')} - {''})}
     def get_all(s, path, keyset=None, page=1000):
+        s.reads = getattr(s, 'reads', []) + [path.partition('?')[0]]
         tb, _, f = path.partition('?'); rows = [r for r in s.t[tb] if s.match(r, f)]
         if tb == 'pha_runs': rows = sorted(rows, key=lambda r: -r['id'])[:1]
         if 'order=service_date.desc' in f: rows = sorted(rows, key=lambda r: r['service_date'], reverse=True)[:1]
@@ -65,6 +76,38 @@ def view(db):
     f = sorted((r['national_id'], r['med_key'], r['outcome'], r['unbilled_value'], r['review_value'], json.dumps(r['detail'], sort_keys=True)) for r in db.t['pha_findings'] if r['active'])
     drop = lambda rows: sorted(json.dumps(json.loads(json.dumps(r), parse_int=float), sort_keys=True) for r in rows)      # 1000 and 1000.0 are the same number
     return f, drop(db.t['pha_patients']), drop(db.t['pha_item_summary']), drop(db.t['pha_month_summary']), drop(db.t['pha_coverage']), drop(db.t['pha_events'])
+
+ITEMS = [{'item_name': 'Carboplatin 450mg'}, {'item_name': 'Cisplatin 50mg'}]      # the billed item list a first single-job run leaves behind
+def seeded(w, **kw):
+    db = Db(**w); db.t['pha_billed_item_stats'] = copy.deepcopy(ITEMS)
+    for k, v in kw.items(): setattr(db, k, v)
+    return db
+
+def plans(db):
+    """the saved plan of every shard (what the shard jobs will read)"""
+    return [(r['shard'], r['plan']['nids'], r['plan']['codes'], r['plan']['sf'], r['plan']['context']) for r in sorted(db.t['pha_shard_io'], key=lambda r: r['shard'])]
+
+class Plan(unittest.TestCase):
+    def test_plan_does_not_read_a_single_dispensing_line_when_the_aggregate_exists(self):
+        db = seeded(world(), reads=[]); rid, n = S.plan(db, 4, log=lambda *a: None)
+        self.assertEqual(n, 4); self.assertNotIn('pha_dispensings', db.reads)          # THE point: 775 pages of lines are never downloaded by the plan
+    def test_without_the_sql_function_the_plan_still_works_and_is_identical(self):
+        a = seeded(world()); S.plan(a, 4, log=lambda *x: None)
+        b = seeded(copy.deepcopy(world()), sql_function=False, reads=[]); S.plan(b, 4, log=lambda *x: None)
+        self.assertIn('pha_dispensings', b.reads); self.assertEqual(plans(a), plans(b))
+    def test_lines_without_a_unique_name_never_break_the_plan(self):
+        # REGRESSION (production, TypeError: '<' not supported between 'float' and 'str'): a missing medication key became NaN, and NaN is truthy
+        w = world(); w['pha_dispensings'] += [dict(w['pha_dispensings'][0], id=900, unique_name=None), dict(w['pha_dispensings'][0], id=901, unique_name=''), dict(w['pha_dispensings'][0], id=902, unique_name='500 MG')]
+        for mode in (True, False):
+            db = seeded(copy.deepcopy(w), sql_function=mode); rid, n = S.plan(db, 3, log=lambda *x: None)
+            self.assertEqual(n, 3); keys = plans(db)[0][4]['keys']; self.assertTrue(all(isinstance(k, str) for k in keys)); self.assertEqual(keys, ['CARBOPLATIN', 'CISPLATIN'])
+    def test_shards_are_even_and_every_patient_is_in_exactly_one(self):
+        db = seeded(world()); S.plan(db, 5, log=lambda *x: None); p = plans(db); every = [n for _, nids, *_ in p for n in nids]
+        self.assertEqual(len(every), len(set(every))); self.assertEqual(len(every), 12)                       # the 12 patients; the late bill belongs to nobody who was dispensed to or holds a receipt
+        sizes = [len(x[1]) for x in p]; self.assertLessEqual(max(sizes) - min(sizes), 1)
+    def test_sharded_run_with_nameless_lines_equals_the_single_run(self):
+        w = world(); w['pha_dispensings'].append(dict(w['pha_dispensings'][0], id=900, unique_name=None)); one = Db(**copy.deepcopy(w)); R.run(one, log=lambda *a: None)
+        many = Db(**copy.deepcopy(w)); many.t['pha_billed_item_stats'] = copy.deepcopy(one.t['pha_billed_item_stats']); sharded(many, 4); self.assertEqual(view(many), view(one))
 
 class Shards(unittest.TestCase):
     def test_sharded_run_equals_the_single_run(self):
