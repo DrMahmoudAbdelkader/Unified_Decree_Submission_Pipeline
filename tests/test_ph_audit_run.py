@@ -5,10 +5,10 @@ import ph_audit_run as R
 
 class Fake:
     """in-memory stand-in for the REST layer"""
-    def __init__(s, disp, billed, mp=(), pt=(), runs=None, manual=(), scope=()):
+    def __init__(s, disp, billed, mp=(), pt=(), runs=None, manual=(), scope=(), receipts=()):
         s.t = {'pha_dispensings': list(disp), 'audit_sf_service_lines': list(billed), 'pharmacy_patient_code_mapping': list(mp), 'patients': list(pt), 'pha_runs': list(runs or []),
                'pha_billed_item_map': list(manual), 'pha_findings': [], 'pha_events': [], 'pha_med_keys': [],
-               'pha_category_scope': list(scope), 'pha_billed_item_stats': [], 'pha_coverage': [], 'pha_patients': [], 'pha_item_summary': [], 'pha_month_summary': []}; s.log = []; s.sch = None
+               'pha_category_scope': list(scope), 'audit_sf_receipts': list(receipts), 'pha_billed_item_stats': [], 'pha_coverage': [], 'pha_patients': [], 'pha_item_summary': [], 'pha_month_summary': []}; s.log = []; s.sch = None
     def get_all(s, path, keyset=None, page=1000):
         tb = path.split('?')[0]; rows = s.t[tb]
         if tb == 'pha_runs': return sorted(rows, key=lambda r: -r['id'])[:1]
@@ -63,32 +63,36 @@ class Run(unittest.TestCase):
         st = R.run(db)
         self.assertEqual([(x['national_id'], x['med_key']) for x in db.t['pha_findings']], [(N1, 'CARBOPLATIN')])      # code 20 found through patients.bconnect_id; the nameless row makes no 'NAN' finding
         self.assertEqual(st['no_unique_name_lines'], 1)
-    def test_financial_category_scope_and_summaries(self):
+    def test_state_fund_patient_is_anyone_with_a_receipt(self):
         N3, N4 = '29003030303033', '29004040404044'
         pt = [{'id': 1, 'national_id': N1, 'financial_state': 'علاج على نفقة الدولة'}, {'id': 2, 'national_id': N2, 'financial_state': 'علاج على نفقة الدولة'},
-              {'id': 3, 'national_id': N3, 'financial_state': 'خاص'}, {'id': 4, 'national_id': N4, 'financial_state': 'تأمين صحي'}]
-        disp = [D(1, '10', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500), D(2, '11', N2, 'CARBOPLATIN 150MG', '2026-05-01', 500),     # N2: State Fund category, NOTHING billed -> still tested
+              {'id': 3, 'national_id': N3, 'financial_state': 'خاص'}, {'id': 4, 'national_id': N4, 'financial_state': 'نفقة الدولة'}]     # N4: the NAME says State Fund, but it has no receipt
+        disp = [D(1, '10', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500), D(2, '11', N2, 'CARBOPLATIN 150MG', '2026-05-01', 500),     # N2: has receipts but NO drug billed -> still tested
                 D(3, '12', N3, 'CARBOPLATIN 150MG', '2026-05-01', 400, 'Outpatient'), D(4, '13', N4, 'CARBOPLATIN 150MG', '2026-05-01', 400), D(5, '14', '0', 'CARBOPLATIN 150MG', '2026-05-01', 50)]
-        billed = [L('a', N1, 'Carboplatin 450mg vial', '2026-05-03', 100), L('b', N4, 'Carboplatin 450mg vial', '2026-05-03', 1), L('c', N1, 'Zofran', '2026-05-03', 10)]
-        db = Fake(disp, billed, pt=pt, runs=[{'id': 1, 'status': 'requested'}], scope=[{'category': 'تأمين صحي', 'audit': False, 'source': 'manual'}])   # a person switched this category OFF
+        billed = [L('a', N1, 'Carboplatin 450mg vial', '2026-05-03', 100), L('c', N1, 'Zofran', '2026-05-03', 10)]
+        receipts = [{'patient_id': N1, 'removed_at': None}, {'patient_id': N2, 'removed_at': None}, {'patient_id': N2 + '', 'removed_at': None}, {'patient_id': None}]
+        db = Fake(disp, billed, pt=pt, receipts=receipts, runs=[{'id': 1, 'status': 'requested'}])
         st = R.run(db); f = {x['national_id']: x for x in db.t['pha_findings']}
         self.assertEqual(sorted(f), [N1, N2]); self.assertEqual(f[N2]['unbilled_value'], 500.0); self.assertEqual(f[N1]['unbilled_value'], 400.0)
-        self.assertEqual((f[N2]['fin_category'], f[N2]['billed_lines'], f[N2]['dispensed_lines']), ('علاج على نفقة الدولة', 0, 1)); self.assertEqual(f[N1]['last_billed_date'], '2026-05-03')
-        self.assertEqual(st['out_of_scope_patients'], 2); self.assertEqual(st['sf_category_without_billing_patients'], 1)
+        self.assertEqual((f[N2]['billed_lines'], f[N2]['dispensed_lines']), (0, 1)); self.assertEqual(f[N1]['last_billed_date'], '2026-05-03')
+        self.assertEqual(st['out_of_scope_patients'], 2); self.assertEqual(st['dispensed_non_sf_value'], 800.0); self.assertEqual(st['sf_patients_without_drug_billing'], 1); self.assertEqual(st['sf_patients_known'], 2)
         cov = {(c['category'], c['status']): c for c in db.t['pha_coverage']}
-        self.assertEqual(cov[('خاص', 'out_of_scope')]['value'], 400.0); self.assertEqual(cov[('تأمين صحي', 'out_of_scope')]['patients'], 1)
+        self.assertEqual(cov[('خاص', 'out_of_scope')]['value'], 400.0); self.assertEqual(cov[('نفقة الدولة', 'out_of_scope')]['patients'], 1)      # category is information only
         self.assertIn(('غير معرّف الهوية', 'unidentified'), cov); self.assertEqual(cov[('علاج على نفقة الدولة', 'audited')]['patients'], 2)
-        sc = {c['category']: c for c in db.t['pha_category_scope']}
-        self.assertTrue(sc['علاج على نفقة الدولة']['audit']); self.assertFalse(sc['خاص']['audit']); self.assertEqual((sc['تأمين صحي']['audit'], sc['تأمين صحي']['source']), (False, 'manual'))
+        self.assertEqual(db.t['pha_category_scope'], [])                                                                                        # nothing is written to the old switches table
         pats = {x['national_id']: x for x in db.t['pha_patients'] if x['national_id']}
-        self.assertEqual((pats[N2]['scope'], pats[N2]['unbilled_value'], pats[N2]['findings']), ('audited', 500.0, 1)); self.assertEqual(pats[N3]['scope'], 'out_of_scope')
-        self.assertEqual(pats[N1]['billed_value'], 100.0)                                                              # only the billed value of items that were dispensed
+        self.assertEqual((pats[N2]['scope'], pats[N2]['unbilled_value'], pats[N2]['findings']), ('audited', 500.0, 1)); self.assertEqual((pats[N3]['scope'], pats[N4]['scope']), ('out_of_scope', 'out_of_scope'))
+        self.assertEqual(pats[N1]['billed_value'], 100.0)
         self.assertEqual(db.t['pha_item_summary'][0]['med_key'], 'CARBOPLATIN'); self.assertEqual(db.t['pha_item_summary'][0]['findings'], 2)
-        self.assertEqual({r['item_name'] for r in db.t['pha_billed_item_stats']}, {'Carboplatin 450mg vial', 'Zofran'})
         mo = [m for m in db.t['pha_month_summary'] if m['status'] == 'audited']; self.assertEqual(sum(m['unbilled'] for m in mo), 900.0); self.assertEqual(mo[0]['month'], '2026-05-01')
-        # a person switches the private category ON: next run tests it
-        db.t['pha_category_scope'] = [c for c in db.t['pha_category_scope'] if c['category'] != 'خاص'] + [{'category': 'خاص', 'audit': True, 'source': 'manual'}]; db.t['pha_runs'].append({'id': 2, 'status': 'requested'}); R.run(db)
-        self.assertIn(N3, {x['national_id'] for x in db.t['pha_findings']})
+        # a receipt for N3 appears later (next sync): the next run tests the patient - no switch to flip
+        db.t['audit_sf_receipts'].append({'patient_id': N3, 'removed_at': None}); db.t['pha_runs'].append({'id': 2, 'status': 'requested'}); R.run(db)
+        self.assertIn(N3, {x['national_id'] for x in db.t['pha_findings']}); self.assertNotIn(N4, {x['national_id'] for x in db.t['pha_findings']})
+    def test_without_any_receipt_nothing_is_flagged_and_findings_are_kept(self):
+        db = Fake([D(1, '10', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500)], [L('a', N2, 'Carboplatin 450mg vial', '2026-05-03', 100)], runs=[{'id': 1, 'status': 'requested'}])
+        db.t['pha_findings'].append({'national_id': N1, 'med_key': 'X', 'active': True})
+        with self.assertRaises(RuntimeError) as c: R.run(db)                                     # N1 has neither a receipt nor a billed drug line: no one is in scope
+        self.assertIn('State Fund', str(c.exception)); self.assertTrue(db.t['pha_findings'][0]['active'])
     def test_manual_mapping_is_used(self):
         disp = [D(1, '10', N1, 'DOXORUBICIN 50MG', '2026-05-01', 400)]; billed = [L('a', N1, 'Adricin 50', '2026-05-02', 400), L('b', N1, 'x', '2026-05-02', 1)]
         db = Fake(disp, billed, runs=[{'id': 1, 'status': 'requested'}], manual=[{'item_name': 'Adricin 50', 'med_key': 'DOXORUBICIN', 'source': 'manual'}]); R.run(db); self.assertEqual(db.t['pha_findings'], [])
