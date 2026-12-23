@@ -132,4 +132,25 @@ class Run(unittest.TestCase):
         m = str(c.exception); self.assertIn('pharmacies', m); self.assertIn('billed_value', m); self.assertIn('pha_events', m)         # every gap in ONE message
         self.assertEqual(db.t['pha_runs'][0]['status'], 'error'); self.assertEqual(db.t['pha_findings'], [])
         db.sch = {t: set(c.split()) for t, c in R.EXPECT.items()}; db.t['pha_runs'].append({'id': 2, 'status': 'requested'}); R.run(db)    # complete schema -> runs
+    def test_ledger_is_read_with_a_cursor_and_a_504_shrinks_the_page(self):
+        data = [L(f'k{i:04d}', N1, 'y', '2026-05-01', 1) for i in range(600)]; seen = []
+        class Db(R.Rest):
+            def __init__(s): pass
+            def _do(s, m, path, **kw):
+                lim = int(path.split('limit=')[1].split('&')[0]); seen.append(path)
+                if lim > 250: raise R.ApiError('GET x -> HTTP 504: upstream request timeout')
+                start = 0 if 'or=(' not in path else int(path.split('line_key.gt.%22k')[1][:4]) + 1
+                class Resp:
+                    def json(_): return data[start:start + lim]
+                return Resp()
+        rows = Db().get_all('audit_sf_service_lines?select=line_key', keyset=R.LINE_KEY)
+        self.assertEqual([r['line_key'] for r in rows], [r['line_key'] for r in data]); self.assertNotIn('offset=', ''.join(seen))
+    def test_original_error_survives_a_dead_database(self):
+        class Db(Fake):
+            def patch(s, table, filt, body):
+                if body.get('status') == 'error': raise R.ApiError('PATCH -> HTTP 504')
+                super().patch(table, filt, body)
+        db = Db([], [], runs=[{'id': 1, 'status': 'requested'}])
+        with self.assertRaises(RuntimeError) as c: R.run(db, log=lambda *a: None)
+        self.assertIn('no dispensing lines', str(c.exception))
 if __name__ == '__main__': unittest.main()
