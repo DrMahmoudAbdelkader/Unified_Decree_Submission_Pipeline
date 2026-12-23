@@ -27,9 +27,12 @@ def map_billed_names(names, keys, manual=None):
     """billed item name -> medication key. A key matches when ALL its words occur as whole words of the billed name; the key with the most words wins
     (GLUCOSE SODIUM beats GLUCOSE). Nothing is guessed from similar spelling: misspelt / brand names stay unmapped and are listed for a person to map once."""
     manual = manual or {}; kt = [(k, set(k.split())) for k in sorted(set(k for k in keys if k), key=lambda k: -len(k.split()))]
+    norm = lambda s: ' '.join(str(s).lower().split())
+    loose = {norm(k): v for k, v in manual.items()}             # the same item typed with other capitals / spacing keeps its mapping
     out = {}
     for n in names:
         if n in manual: out[n] = manual[n]; continue
+        if norm(n) in loose: out[n] = loose[norm(n)]; continue
         w = set(tokens(n)); hit = next((k for k, ks in kt if ks <= w), None); out[n] = hit
     return out
 
