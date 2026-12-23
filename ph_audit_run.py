@@ -216,6 +216,10 @@ def preflight(db, log=print):
 def run(db, trigger='schedule', log=print):
     runs = db.get_all('pha_runs?select=id,status,started_at,requested_at&order=id.desc&limit=1', keyset=None)[:1]
     cur = runs[0] if runs and runs[0]['status'] == 'requested' else None
+    if runs and runs[0]['status'] == 'running' and os.environ.get('PHA_SINGLE') == '1':     # the workflow runs one full audit at a time, so this row belongs to a dead run
+        log(f"run {runs[0]['id']} was left as 'running' - closing it")
+        db.patch('pha_runs', f"id=eq.{runs[0]['id']}", {'status': 'error', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'error': 'run stopped before finishing'})
+        runs = [{**runs[0], 'status': 'error'}]
     if runs and runs[0]['status'] == 'running' and runs[0].get('started_at') and (dt.datetime.utcnow() - dt.datetime.fromisoformat(runs[0]['started_at'].replace('Z', '')[:19])).total_seconds() < 1800:
         log('another run is active - exit'); return None
     if not cur and trigger == 'schedule':                  # the 3-hourly poll: nothing was requested -> recompute only if the last good run is older than 6 h
