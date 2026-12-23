@@ -1,14 +1,16 @@
 """Pharmacy audit - pure matching logic (no network, no files). Used by ph_audit_run.py and unit-tested in tests/test_ph_audit_core.py.
 
-IDEA  Per patient and medication every State Fund billed line is used once: it first pays the dispensing nearest to it in date, and what is left covers
-other open dispensings (later ones, or up to 14 days before the bill). Each dispensing reports only ITS OWN shortfall (5 % tolerated).
-A dispensing covered only when the bill window is stretched to 60 days stays in unbilled and is also marked REVIEW.
-Value (qty x price) is compared, not quantity, so vial / mg / pack unit differences between the pharmacy and the billing staff cannot create false findings."""
+Per patient and medication, in this order:
+  1. TOTAL QUANTITY dispensed against total quantity claimed.
+  2. TOTAL VALUE, +/- 100 EGP ignored (never used to ignore a quantity mismatch).
+Outcomes: matched / value_diff / wrong_qty (quantity differs, value agrees) / unclaimed / wrong_item (claimed under another item name) / overclaimed.
+Which dispensing is unclaimed: claimed quantity is placed first on dispensings within +/- 2 days, what is left on the nearest open dispensing;
+whatever stays open is the unclaimed quantity, on its own dispensing date (so the sum always equals dispensed - claimed).
+A CONFIRMED unclaimed entry has no doubt attached to it; every doubtful one is kept apart with its reason."""
 import re
 import numpy as np
 import pandas as pd
 
-WINDOW, REVIEW_WINDOW, TOL, THRESHOLD = 14, 60, 0.05, 200.0
 STOP = set('MG ML MCG G GM IU L TABLET TABLETS TAB TABS CAPSULE CAPSULES CAP CAPS VIAL VIALS AMPOULE AMPOULES AMP AMPS INJ INJECTION INJECTIONS SYRINGE SYRINGES SOLUTION INFUSION IV I V ORAL '
            'SYRUP SUSPENSION CREAM BAG BOTTLE OINTMENT DROPS PRE FILLED PEN S C SR XR FILM COATED SUPPOSITORY PRICE PACK OF X FOR USE POWDER SOLN ORAL ML DISPERSIBLE'.split())
 
@@ -34,58 +36,167 @@ def map_billed_names(names, keys, manual=None):
         w = set(tokens(n)); hit = next((k for k, ks in kt if ks <= w), None); out[n] = hit
     return out
 
-def _uncovered(dt, dv, bt, bv, window, tol):
-    """allocate billed value to dispensings (every bill is used once) -> what each dispensing is still short of, on its own"""
-    need, left = list(dv), list(bv)
-    def take(i, j):
-        x = max(0.0, min(need[i], left[j])); need[i] -= x; left[j] -= x
-    # 1. each bill first pays the dispensing closest to it in date
-    for _, _, i, j in sorted((abs((bt[j] - dt[i]).days), dt[i], i, j) for i in range(len(dt)) for j in range(len(bt)) if abs((bt[j] - dt[i]).days) <= window): take(i, j)
-    # 2. what is left of a bill covers still-open dispensings, oldest first: later ones (multi-month supply) or up to `window` days before the bill
-    for j in sorted(range(len(bt)), key=lambda j: bt[j]):
-        for i in sorted(range(len(dt)), key=lambda i: dt[i]):
-            if (bt[j] - dt[i]).days <= window: take(i, j)
-    return [0.0 if n <= tol * v + 0.005 else n for n, v in zip(need, dv)]      # short by <= 5 % of this dispensing: covered
+DATE_TOL, VALUE_TOL, ITEM_WINDOW, DUE_DAYS, PRICE_RATIO, EPS = 2, 100.0, 14, 14, 1.5, 0.005
+OUTCOMES = ('unclaimed', 'wrong_item', 'wrong_qty', 'value_diff', 'overclaimed')
 
-def compute(disp, billed, window=WINDOW, review_window=REVIEW_WINDOW, tol=TOL):
-    """disp: nid, med_key, date, value, quantity, pharmacy ;  billed: nid, med_key, date, value  ->  one row per dispensing event with unbilled / review value.
-    unbilled = not covered within the window ; review = the PART OF unbilled that a bill up to review_window days later would cover."""
-    bills = {}
-    for n, k, t, v in zip(billed.nid, billed.med_key, pd.to_datetime(billed.date), billed.value.astype(float)):
-        bills.setdefault((n, k), []).append((t, v))
-    out = disp.copy(); unb = pd.Series(0.0, index=out.index); rev = pd.Series(0.0, index=out.index)
-    t_all, v_all = pd.to_datetime(out.date), out.value.astype(float)
-    for key, idx in out.groupby(['nid', 'med_key'], sort=False).groups.items():
-        idx = list(idx); dt = list(t_all.loc[idx]); dv = list(v_all.loc[idx]); bt = [t for t, _ in bills.get(key, [])]; bv = [v for _, v in bills.get(key, [])]
-        short = _uncovered(dt, dv, bt, bv, window, tol); late = _uncovered(dt, dv, bt, bv, review_window, tol)
-        for i, s, l in zip(idx, short, late): unb[i] = s; rev[i] = max(0.0, s - l)
-    out['unbilled'] = unb.round(2); out['review'] = rev.round(2); return out
+def _num(v):
+    try: x = float(v)
+    except (TypeError, ValueError): return 0.0
+    return 0.0 if x != x else x
 
-def findings(events, billed, threshold=THRESHOLD):
-    """aggregate events per patient + medication; a finding needs unbilled value above the threshold (cumulative per patient and medication)."""
-    g = events.groupby(['nid', 'med_key']).agg(patient_name=('patient_name', 'last'), patient_code=('patient_code', 'last'), pharmacies=('pharmacy', lambda s: ', '.join(sorted({x.strip() for x in s if isinstance(x, str) and x.strip()}))),
-        first_date=('date', 'min'), last_date=('date', 'max'), dispensed_value=('value', 'sum'), unbilled_value=('unbilled', 'sum'), review_value=('review', 'sum'),
-        unbilled_events=('unbilled', lambda s: int((s > 0).sum()))).reset_index()
-    bv = billed.groupby(['nid', 'med_key']).value.sum().rename('billed_value'); g = g.join(bv, on=['nid', 'med_key']); g['billed_value'] = g.billed_value.fillna(0.0)
-    for c in ('dispensed_value', 'unbilled_value', 'review_value', 'billed_value'): g[c] = g[c].round(2)
-    return g[g.unbilled_value > threshold].sort_values('unbilled_value', ascending=False).reset_index(drop=True)
+def _net(rows):
+    """returns / reversals (negative quantity or value) reduce the nearest earlier line (else the nearest one)"""
+    pos = [dict(r) for r in rows if r['q'] >= 0 and r['v'] >= 0]
+    for n in (r for r in rows if r['q'] < 0 or r['v'] < 0):
+        q, v = abs(n['q']), abs(n['v'])
+        for r in sorted(pos, key=lambda r: ((r['d'] > n['d']), abs((r['d'] - n['d']).days))):
+            tq, tv = min(q, r['q']), min(v, r['v']); r['q'] -= tq; r['v'] -= tv; q -= tq; v -= tv
+            if q <= EPS and v <= EPS: break
+    return [r for r in pos if r['q'] > EPS or r['v'] > EPS]
 
+def _allocate(D, B):
+    """place claimed quantity on dispensings: within DATE_TOL days first, then the nearest open one"""
+    for r in D: r.update(open=r['q'], cq=0.0, cv=0.0, on=[])
+    for b in B: b['left'] = b['q']
+    pairs = sorted((abs((b['d'] - a['d']).days), abs(a['q'] - b['q']), a['d'], i, j) for i, a in enumerate(D) for j, b in enumerate(B))
+    for near in (True, False):
+        for gap, _, _, i, j in pairs:
+            if (gap <= DATE_TOL) is not near: continue
+            a, b = D[i], B[j]; x = min(a['open'], b['left'])
+            if x <= EPS: continue
+            a['open'] -= x; b['left'] -= x; a['cq'] += x; a['cv'] += x * (b['v'] / b['q']); a['on'].append((b, gap))
+
+def _mixed(rows):
+    u = [r['v'] / r['q'] for r in rows if r['q'] > EPS and r['v'] > EPS]
+    return bool(u) and max(u) > PRICE_RATIO * min(u)
+
+def _pair(D, B):
+    D.sort(key=lambda r: r['d']); B.sort(key=lambda r: r['d']); _allocate(D, B)
+    dq, dv, bq, bv = (sum(r[c] for r in X) for X, c in ((D, 'q'), (D, 'v'), (B, 'q'), (B, 'v')))
+    qg, vg = dq - bq, dv - bv
+    if abs(qg) <= EPS: out = 'matched' if abs(vg) <= VALUE_TOL else 'value_diff'
+    elif bv > EPS and abs(vg) <= VALUE_TOL: out = 'wrong_qty'
+    else: out = 'unclaimed' if qg > 0 else 'overclaimed'
+    return {'D': D, 'B': B, 'dq': dq, 'dv': dv, 'bq': bq, 'bv': bv, 'qg': qg, 'vg': vg, 'outcome': out, 'notes': []}
+
+def _wrong_item(key, p, pairs, loose):
+    """unclaimed dispensings explained by a claim of the same value (+/- VALUE_TOL) under another item name, within ITEM_WINDOW days"""
+    cand = [b for k, o in pairs.items() if k != key and (not o['D'] or o['bv'] - o['dv'] > VALUE_TOL) for b in o['B'] if b['left'] > EPS]
+    cand = [(b, b['left'] * b['v'] / b['q']) for b in cand] + [(b, b['v']) for b in loose]
+    for a in (a for a in p['D'] if a['open'] > EPS):
+        short = a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v']
+        hits = [(abs((b['d'] - a['d']).days), abs(v - short), i, b, v) for i, (b, v) in enumerate(cand)
+                if not b.get('used') and abs((b['d'] - a['d']).days) <= ITEM_WINDOW and abs(v - short) <= VALUE_TOL and v >= short / 2]
+        if hits:
+            _, _, _, b, v = min(hits, key=lambda h: h[:3]); b['used'] = True; a['wrong'] = (b, v)
+            for o in pairs.values():
+                if any(b is x for x in o['B']): o['notes'].append(f'claim of {b["d"]:%Y-%m-%d} explains unclaimed {key}')
+
+def _doubts(a, p, key, loose, billed_keys, due):
+    why = []
+    if a['q'] <= EPS: why.append('dispensed quantity missing')
+    if due is not None and a['d'] > due: why.append('dispensed recently, claim may not be due yet')
+    if any(r['q'] <= EPS for r in p['B']) or any(r.get('noq') for r in p['B']): why.append('claimed quantity missing')
+    if p['bq'] > EPS and p['dq'] > EPS:
+        ratio = (p['bv'] / p['bq']) / (p['dv'] / p['dq']) if p['dv'] > EPS else 0
+        if not 1 / PRICE_RATIO <= ratio <= PRICE_RATIO: why.append('claim and pharmacy seem to count different units')
+    if _mixed(p['D']) or _mixed(p['B']): why.append('mixed strengths / packs under one medication name')
+    if key not in billed_keys: why.append('no claimed item is mapped to this medication')
+    if p['bq'] > EPS and p['vg'] < -VALUE_TOL: why.append('claimed value is higher than dispensed')
+    short = a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v']
+    if any(not b.get('used') and abs((b['d'] - a['d']).days) <= DATE_TOL and short / 2 <= b['v'] <= short * 2 for b in loose): why.append('an unmapped claimed item of similar value exists on that date')
+    return why
+
+def _d(t): return t.strftime('%Y-%m-%d')
+
+def _detail(p):
+    disp, bills = [], []
+    for a in p['D']:
+        unit = a['v'] / a['q'] if a['q'] > EPS else 0.0; short = a['open'] * unit
+        x = {'date': _d(a['d']), 'pharmacy': a.get('ph'), 'item': a.get('item'), 'qty': round(a['q'], 3), 'value': round(a['v'], 2), 'claimed_qty': round(a['cq'], 3),
+             'claimed_value': round(a['cv'], 2), 'claim_dates': sorted({_d(b['d']) for b, _ in a['on']}), 'receipts': sorted({str(b['receipt']) for b, _ in a['on'] if b.get('receipt')}),
+             'max_date_gap': max((g for _, g in a['on']), default=None), 'unclaimed_qty': round(a['open'], 3), 'unclaimed_value': round(short, 2),
+             'value_diff': round(a['v'] - a['cv'], 2), 'confirmed': bool(a.get('confirmed')), 'doubts': a.get('doubts') or []}
+        if a.get('wrong'):
+            b, v = a['wrong']; x['wrong_item'] = {'item': b.get('item'), 'date': _d(b['d']), 'receipt': b.get('receipt'), 'value': round(v, 2)}
+        disp.append(x)
+    for b in p['B']:
+        bills.append({'date': _d(b['d']), 'receipt': b.get('receipt'), 'item': b.get('item'), 'qty': round(b['q'], 3), 'value': round(b['v'], 2), 'unused_qty': round(max(0.0, b.get('left', 0)), 3)})
+    return {'disp': disp, 'bills': bills, 'notes': p['notes']}
+
+def audit(disp, billed, unmapped=None, today=None):
+    """disp: nid, med_key, date, value, quantity, pharmacy, patient_name, patient_code [, unique_name]
+    billed: nid, med_key, date, value, qty [, item, receipt] ; unmapped: claimed lines with no medication key (nid, date, value, qty, item, receipt)
+    -> (disp + unbilled [confirmed unclaimed value] / review [doubtful unclaimed value], findings)"""
+    disp, billed = disp.reset_index(drop=True), billed.reset_index(drop=True)
+    unb, rev = [0.0] * len(disp), [0.0] * len(disp)
+    def rows(df, qcol):
+        if df is None or not len(df): return
+        cols = {c: df[c].tolist() for c in df.columns}; t = pd.to_datetime(df.date).tolist()
+        for i in range(len(df)):
+            noq = cols.get(qcol, [None] * len(df))[i]
+            yield i, cols['nid'][i], {'d': t[i], 'v': _num(cols['value'][i]), 'q': _num(noq), 'noq': noq is None or noq != noq,
+                                      'item': (cols.get('item') or cols.get('unique_name') or [None] * len(df))[i], 'receipt': (cols.get('receipt') or [None] * len(df))[i]}, cols
+    D, B, L, who = {}, {}, {}, {}
+    for i, n, r, c in rows(disp, 'quantity'):
+        r.update(i=i, ph=c['pharmacy'][i]); D.setdefault(n, {}).setdefault(c['med_key'][i], []).append(r); who[(n, c['med_key'][i])] = i
+    if not D: return disp.assign(unbilled=unb, review=rev), pd.DataFrame(columns=FIND_COLS)
+    d0, d1 = pd.to_datetime(disp.date).min(), pd.to_datetime(disp.date).max()
+    lo, hi = d0 - pd.Timedelta(days=DATE_TOL), d1 + pd.Timedelta(days=60)          # claims outside the dispensing period belong to dispensings that were not imported
+    for _, n, r, c in rows(billed, 'qty'):
+        if lo <= r['d'] <= hi: B.setdefault(n, {}).setdefault(c['med_key'][_], []).append(r)
+    for _, n, r, c in rows(unmapped, 'qty'):
+        if lo <= r['d'] <= hi and r['v'] > 0: L.setdefault(n, []).append(r)
+    billed_keys = set(billed.med_key) if len(billed) else set()
+    now = pd.Timestamp(today) if today is not None else pd.Timestamp.now().normalize()
+    seen = pd.to_datetime(pd.Series([x for t in (billed, unmapped) if t is not None and len(t) for x in t.date], dtype=object)); seen = seen[seen <= now]     # how far the whole ledger reaches
+    due = seen.max() - pd.Timedelta(days=DUE_DAYS) if len(seen) else None
+    found = []
+    for n, meds in D.items():
+        pairs = {k: _pair(_net(meds.get(k, [])), _net(B.get(n, {}).get(k, []))) for k in sorted(set(meds) | set(B.get(n, {})))}
+        loose = L.get(n, [])
+        for k, p in pairs.items():
+            if k in meds and p['outcome'] == 'unclaimed': _wrong_item(k, p, pairs, loose)
+        for k, p in pairs.items():
+            if k not in meds or not p['D'] or p['outcome'] == 'matched': continue
+            conf_q = conf_v = doubt_v = 0.0
+            if p['outcome'] == 'unclaimed':
+                gone = [a for a in p['D'] if a['open'] > EPS]
+                for a in gone:
+                    if a.get('wrong'): continue
+                    short = a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v']
+                    a['doubts'] = _doubts(a, p, k, loose, billed_keys, due); a['confirmed'] = not a['doubts']
+                    if a['confirmed']: conf_q += a['open']; conf_v += short; unb[a['i']] = round(short, 2)
+                    else: doubt_v += short; rev[a['i']] = round(short, 2)
+                if gone and all(a.get('wrong') for a in gone): p['outcome'] = 'wrong_item'
+            meta = who[(n, k)]
+            found.append({'nid': n, 'med_key': k, 'patient_name': disp.patient_name.iat[meta], 'patient_code': disp.patient_code.iat[meta],
+                          'pharmacies': ', '.join(sorted({a['ph'].strip() for a in p['D'] if isinstance(a['ph'], str) and a['ph'].strip()})),
+                          'first_date': _d(p['D'][0]['d']), 'last_date': _d(p['D'][-1]['d']), 'dispensed_value': round(p['dv'], 2), 'billed_value': round(p['bv'], 2),
+                          'dispensed_qty': round(p['dq'], 3), 'billed_qty': round(p['bq'], 3), 'qty_gap': round(p['qg'], 3), 'value_gap': round(p['vg'], 2), 'outcome': p['outcome'],
+                          'confirmed_qty': round(conf_q, 3), 'unbilled_value': round(conf_v, 2), 'review_value': round(doubt_v, 2),
+                          'unbilled_events': sum(1 for a in p['D'] if a.get('confirmed')), 'detail': _detail(p)})
+    fi = pd.DataFrame(found, columns=FIND_COLS).sort_values(['unbilled_value', 'review_value', 'nid', 'med_key'], ascending=[False, False, True, True]).reset_index(drop=True)
+    return disp.assign(unbilled=unb, review=rev), fi
+
+FIND_COLS = ['nid', 'med_key', 'patient_name', 'patient_code', 'pharmacies', 'first_date', 'last_date', 'dispensed_value', 'billed_value', 'dispensed_qty', 'billed_qty', 'qty_gap',
+             'value_gap', 'outcome', 'confirmed_qty', 'unbilled_value', 'review_value', 'unbilled_events', 'detail']
 
 # ───────────── summaries for the module screens (State Fund patient = has a receipt; the financial category is shown for information only) ─────────────
 UNKNOWN_CAT, UNIDENT_CAT = 'غير محدد', 'غير معرّف الهوية'
 def _s(x): return None if x is None or (isinstance(x, float) and np.isnan(x)) or x is pd.NaT else x
 
 def enrich_findings(fi, ev, b, cat_by_nid):
-    """add category + counts that let the screen sort / filter findings: dispensed lines, billed lines, last bill date, biggest single dispensing, quantity"""
+    """add category + counts that let the screen sort / filter findings: dispensed lines, billed lines, last bill date, biggest single dispensing"""
     if fi.empty:
-        for c in ('fin_category', 'dispensed_lines', 'billed_lines', 'last_billed_date', 'max_single_value', 'dispensed_qty'): fi[c] = None
+        for c in ('fin_category', 'dispensed_lines', 'billed_lines', 'last_billed_date', 'max_single_value'): fi[c] = None
         return fi
     k = ['nid', 'med_key']
-    e = ev.assign(q=pd.to_numeric(ev.quantity, errors='coerce')).groupby(k).agg(dispensed_lines=('value', 'size'), max_single_value=('value', 'max'), dispensed_qty=('q', 'sum')).reset_index()
+    e = ev.groupby(k).agg(dispensed_lines=('value', 'size'), max_single_value=('value', 'max')).reset_index()
     bb = b.groupby(k).agg(billed_lines=('value', 'size'), last_billed_date=('date', 'max')).reset_index() if len(b) else pd.DataFrame(columns=k + ['billed_lines', 'last_billed_date'])
     out = fi.merge(e, on=k, how='left').merge(bb, on=k, how='left')
     out['billed_lines'] = out.billed_lines.fillna(0).astype(int); out['dispensed_lines'] = out.dispensed_lines.fillna(0).astype(int)
-    out['max_single_value'] = out.max_single_value.round(2); out['dispensed_qty'] = out.dispensed_qty.round(3)
+    out['max_single_value'] = out.max_single_value.round(2)
     out['last_billed_date'] = [None if _s(x) is None else str(x)[:10] for x in out.last_billed_date]
     out['fin_category'] = out.nid.map(lambda n: cat_by_nid.get(n) or UNKNOWN_CAT); return out
 

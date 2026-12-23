@@ -14,7 +14,8 @@ LINE_KEY = ('service_date', 'line_key', 'piece_no')     # cursor for the ledger;
 EXPECT = {
     'pha_runs': 'status trigger started_at finished_at stats error',
     'pha_findings': 'national_id med_key patient_name patient_code pharmacies first_date last_date dispensed_value unbilled_value review_value unbilled_events billed_value active run_id '
-                    'fin_category dispensed_lines billed_lines last_billed_date max_single_value dispensed_qty',
+                    'fin_category dispensed_lines billed_lines last_billed_date max_single_value dispensed_qty '
+                    'outcome billed_qty qty_gap value_gap confirmed_qty detail',
     'pha_events': 'national_id med_key disp_date pharmacy quantity value unbilled review',
     'pha_billed_item_map': 'item_name med_key source updated_at',
     'pha_med_keys': 'med_key example lines value',
@@ -142,7 +143,7 @@ def load_inputs(db, log=print):
     if len(disp):
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
         if hasattr(db, 'check_full_query'): db.check_full_query(a.date(), b.date())
-        billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,item_name,service_date,value&cat=eq.drug&removed_at=is.null'
+        billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity&cat=eq.drug&removed_at=is.null'
                             f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}', keyset=LINE_KEY)
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
     return disp, mp, pt, pd.DataFrame(billed), manual
@@ -176,13 +177,16 @@ def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
     st['unidentified_lines'] = int((a.scope == 'unidentified').sum()); d = a[a.scope != 'unidentified'].copy()
     st['no_unique_name_lines'] = int(d.unique_name.isna().sum() + (d.unique_name.astype(str).str.strip() == '').sum())    # raw-built rows whose item is not in the catalogue yet
     d['med_key'] = d.unique_name.map(C.med_key); st['no_key_lines'] = int(d.med_key.isna().sum()); d = d[d.med_key.notna()]
-    d['value'] = pd.to_numeric(d.total, errors='coerce'); st['unpriced_lines'] = int(d.value.isna().sum()); d = d[d.value.notna() & (d.value > 0)]
+    d['value'] = pd.to_numeric(d.total, errors='coerce'); st['unpriced_lines'] = int(d.value.isna().sum()); d = d[d.value.notna() & (d.value != 0)]                                              # negative = a return: netted by the engine
     d = d.rename(columns={'disp_date': 'date'}); d['quantity'] = pd.to_numeric(d.quantity, errors='coerce')
     keys = sorted(d.med_key.unique()); names = sorted(billed.item_name.dropna().unique()) if len(billed) else []
     nmap = C.map_billed_names(names, keys, manual)
-    b = billed.assign(med_key=billed.item_name.map(nmap)) if len(billed) else pd.DataFrame(columns=['patient_id', 'item_name', 'service_date', 'value', 'med_key'])
-    st['billed_lines'] = int(len(b)); st['billed_unmapped_lines'] = int(b.med_key.isna().sum()); b = b[b.med_key.notna()].rename(columns={'patient_id': 'nid', 'service_date': 'date'})
-    b['value'] = pd.to_numeric(b.value, errors='coerce').fillna(0); b['nid'] = b.nid.astype(str)
+    b = billed.assign(med_key=billed.item_name.map(nmap), qty=piece_qty(billed)) if len(billed) else pd.DataFrame(columns=['patient_id', 'item_name', 'service_date', 'value', 'med_key', 'qty', 'receipt_id'])
+    b = b.rename(columns={'patient_id': 'nid', 'service_date': 'date', 'item_name': 'item', 'receipt_id': 'receipt'}); b['nid'] = b.nid.astype(str); b['value'] = pd.to_numeric(b.value, errors='coerce').fillna(0)
+    st['billed_lines'] = int(len(b)); st['billed_unmapped_lines'] = int(b.med_key.isna().sum())
+    not_drug = {n for n, k in manual.items() if k is None}                              # mapped by a person to '-': never a candidate for a wrong item name
+    if keep is not None: keep['unmapped'] = b[b.med_key.isna() & ~b.item.isin(not_drug)].reset_index(drop=True)
+    b = b[b.med_key.notna()]
     st['dispensed_non_sf_value'] = round(float(d[d.scope == 'out_of_scope'].value.sum()), 2)      # not tested: the national id has no receipt in the State Fund receipts
     st['out_of_scope_lines'] = int((d.scope == 'out_of_scope').sum()); st['out_of_scope_patients'] = int(d[d.scope == 'out_of_scope'].nid.nunique())
     st['sf_patients_without_drug_billing'] = int(d[(d.scope == 'audited') & ~d.nid.isin(billed_nids)].nid.nunique()); st['sf_patients_known'] = len(sf)    # have receipts, but no drug is billed to them
@@ -193,6 +197,15 @@ def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
         keep.update(all=full, cat_by_nid=fin, categories=sorted(set(a.cat) - {C.UNIDENT_CAT}), billed_stats=item_stats(billed))
     d = d[d.scope == 'audited']
     return d.reset_index(drop=True), b.reset_index(drop=True), nmap, keys, st
+
+def piece_qty(billed):
+    """the ledger keeps a line's quantity on its first piece only: give every note-dated piece its share (by value)"""
+    if 'quantity' not in billed or 'line_key' not in billed: return billed.quantity if 'quantity' in billed else np.nan
+    q = pd.to_numeric(billed.quantity, errors='coerce'); total = billed.line_key.map(q[billed.piece_no == 0].groupby(billed.line_key).first())
+    if 'line_value' not in billed: return q
+    lv = pd.to_numeric(billed.line_value, errors='coerce'); v = pd.to_numeric(billed.value, errors='coerce')
+    share = (v / lv).where(lv != 0)
+    return (total * share).where(share.notna(), q)
 
 def item_stats(billed):
     """per billed item name: lines, value, first / last date - feeds the mapping screen (the old query grouped 460k rows on every open and timed out)"""
@@ -213,18 +226,15 @@ def preflight(db, log=print):
         if gone: gaps.append(f'{t}: missing column(s) {", ".join(gone)}')
     if gaps: raise RuntimeError('schema mismatch - ' + ' | '.join(gaps))
 
-# ───── incremental matching: a (patient, medication) pair is matched again only when something it depends on changed ─────
+# ───── incremental writing: only (patient, medication) pairs whose result changed are written again ─────
 def rules_version():
     return hashlib.sha256(b''.join(open(p, 'rb').read() for p in (C.__file__, __file__))).hexdigest()
 
-def pair_prints(d, b, rules):
-    """{(nid, med_key): fingerprint of every dispensing and billed line of that pair}"""
-    sig = {}
-    for r in d[['nid', 'med_key', 'id', 'date', 'value', 'quantity', 'pharmacy', 'patient_name', 'patient_code', 'cat']].itertuples(index=False, name=None):
-        sig.setdefault(r[:2], []).append('|'.join(map(str, r[2:])))
-    for r in b[['nid', 'med_key', 'date', 'value']].itertuples(index=False, name=None):
-        if r[:2] in sig: sig[r[:2]].append(f'B|{r[2]}|{r[3]}')
-    return {k: hashlib.sha1('\n'.join([rules] + sorted(v)).encode()).hexdigest() for k, v in sig.items()}
+def result_prints(pairs, fi, rules):
+    """{(nid, med_key): fingerprint of what was concluded}. The whole audit is recomputed every run (one claim can affect several medications);
+    only pairs whose conclusion changed are written."""
+    res = {(r['nid'], r['med_key']): json.dumps(py(r), default=str, sort_keys=True) for r in fi.to_dict('records')}
+    return {k: hashlib.sha1((rules + res.get(k, '')).encode()).hexdigest() for k in pairs}
 
 def load_state(db):
     """what the last successful run saw and concluded; None when the table does not exist (then every run is a full one)"""
@@ -234,19 +244,6 @@ def load_state(db):
         if 'PGRST205' in str(ex) or 'HTTP 404' in str(ex): return None
         raise
     return {(r['national_id'], r['med_key']): r for r in rows}
-
-def match_changed(d, b, state, fps):
-    """match only the changed pairs (with their FULL history: running totals); reuse the saved result of all others -> events, changed pairs"""
-    dirty = {k for k, f in fps.items() if (state.get(k) or {}).get('fp') != f}
-    unb, rev = {}, {}
-    for k, row in state.items():
-        if k in fps and k not in dirty:
-            for i, (u, v) in (row.get('res') or {}).items(): unb[int(i)], rev[int(i)] = u, v
-    if dirty:
-        todo = C.compute(d[[p in dirty for p in zip(d.nid, d.med_key)]], b[[p in dirty for p in zip(b.nid, b.med_key)]])
-        unb.update(zip(todo.id.astype(int), todo.unbilled)); rev.update(zip(todo.id.astype(int), todo.review))
-    ids = d.id.astype(int)
-    return d.assign(unbilled=[float(unb.get(i, 0.0)) for i in ids], review=[float(rev.get(i, 0.0)) for i in ids]), dirty
 
 def by_patient(pairs):
     """-> PostgREST filters, one per patient"""
@@ -282,18 +279,18 @@ def run(db, trigger='schedule', log=print):
         d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual, sf, keep)
         if d.empty: raise RuntimeError('no dispensing line belongs to a patient with State Fund receipts - check that the dispensing data carries national ids (existing findings kept)')
         state = None if isinstance(db, Sample) else load_state(db)
-        if state is None:
-            ev, fps, dirty, removed, full = C.compute(d, b), {}, set(), set(), True
-            dirty = set(zip(d.nid, d.med_key))
+        ev, fi = C.audit(d, b, keep.get('unmapped'))
+        fi = C.enrich_findings(fi, ev, b, keep['cat_by_nid'])
+        pairs = set(zip(d.nid, d.med_key))
+        if state is None: fps, dirty, removed, full = {}, pairs, set(), True
         else:
-            fps = pair_prints(d, b, rules_version())
-            ev, dirty = match_changed(d, b, {} if os.environ.get('PHA_FORCE') == 'true' else state, fps)
-            removed = set(state) - set(fps)
-            full = not state or os.environ.get('PHA_FORCE') == 'true' or len({n for n, _ in dirty | removed}) > 500      # many changes: rewriting everything is faster
-        fi = C.enrich_findings(C.findings(ev, b), ev, b, keep['cat_by_nid'])
-        st.update(pairs_total=int(len(set(zip(d.nid, d.med_key)))), pairs_matched=len(dirty), pairs_removed=len(removed))
-        log(f'matching {len(dirty)} changed pair(s), {len(removed)} removed, of {st["pairs_total"]}')
-        st.update(categories=len(keep['categories']), events=int(len(ev)), findings=int(len(fi)), unbilled_value=float(fi.unbilled_value.sum()), review_value=float(fi.review_value.sum()), keys=len(keys))
+            fps = result_prints(pairs, fi, rules_version()); force = os.environ.get('PHA_FORCE') == 'true'
+            dirty = {k for k, f in fps.items() if force or (state.get(k) or {}).get('fp') != f}; removed = set(state) - set(fps)
+            full = not state or force or len({n for n, _ in dirty | removed}) > 500      # many changes: rewriting everything is faster
+        st.update(pairs_total=len(pairs), pairs_matched=len(dirty), pairs_removed=len(removed))
+        log(f'{len(dirty)} changed pair(s), {len(removed)} removed, of {st["pairs_total"]}')
+        st.update(categories=len(keep['categories']), events=int(len(ev)), findings=int(len(fi)), unbilled_value=float(fi.unbilled_value.sum()), review_value=float(fi.review_value.sum()), keys=len(keys),
+                  outcomes={str(k): int(v) for k, v in fi.outcome.value_counts().items()})
         # mapping tables
         db.post('pha_billed_item_map', [{'item_name': n, 'med_key': k, 'source': 'auto', 'updated_at': now} for n, k in nmap.items() if n not in manual], on_conflict='item_name')
         kc = d.groupby('med_key').agg(example=('unique_name', 'first'), lines=('value', 'size'), value=('value', 'sum')).reset_index()
@@ -307,7 +304,7 @@ def run(db, trigger='schedule', log=print):
         if state is not None and (dirty or removed):        # if this run dies half way, these pairs are matched again next time
             db.post('pha_pair_state', [{'national_id': n, 'med_key': k, 'fp': '', 'res': {}} for n, k in dirty | removed], on_conflict='national_id,med_key')
         if not full: rows = [r for r in rows if (r['national_id'], r['med_key']) in dirty]
-        db.post('pha_findings', rows, on_conflict='national_id,med_key')
+        db.post('pha_findings', rows, on_conflict='national_id,med_key', batch=200)      # each row carries its entry-by-entry detail
         if full: db.patch('pha_findings', f'or=(run_id.is.null,run_id.neq.{rid})', {'active': False})
         else:
             for flt in by_patient((dirty | removed) - set(zip(fi.nid, fi.med_key))): db.patch('pha_findings', flt, {'active': False})
@@ -319,10 +316,7 @@ def run(db, trigger='schedule', log=print):
         db.post('pha_events', [{'national_id': r.nid, 'med_key': r.med_key, 'disp_date': str(r.date)[:10], 'pharmacy': r.pharmacy, 'quantity': r.quantity, 'value': round(r.value, 2),
                                 'unbilled': r.unbilled, 'review': r.review} for r in e.itertuples()])      # post() turns NaN (e.g. a missing quantity / pharmacy) into null
         if state is not None:                               # remember, only after every result was written
-            res = {}
-            for r in ev[(ev.unbilled > 0) | (ev.review > 0)].itertuples():
-                if (r.nid, r.med_key) in dirty: res.setdefault((r.nid, r.med_key), {})[str(int(r.id))] = [float(r.unbilled), float(r.review)]
-            db.post('pha_pair_state', [{'national_id': n, 'med_key': k, 'fp': fps[(n, k)], 'res': res.get((n, k), {})} for n, k in dirty], on_conflict='national_id,med_key')
+            db.post('pha_pair_state', [{'national_id': n, 'med_key': k, 'fp': fps[(n, k)], 'res': {}} for n, k in dirty], on_conflict='national_id,med_key')
             for flt in by_patient(removed): db.delete('pha_pair_state', flt)
         db.patch('pha_runs', f'id=eq.{rid}', {'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'stats': st}); log('done', json.dumps(st)); return st
     except Exception as ex:
