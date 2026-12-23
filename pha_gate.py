@@ -14,10 +14,12 @@ def output(**kv):
 
 if sys.argv[1] == 'check':
     # a change to the matching rules also counts as a change
-    code = hashlib.sha256(b''.join(open(p, 'rb').read() for p in ('ph_audit_core.py', 'ph_audit_run.py'))).hexdigest()
+    code = hashlib.sha256(b''.join(open(p, 'rb').read() for p in ('ph_audit_core.py', 'ph_audit_run.py', 'ph_audit_shard.py'))).hexdigest()
     r = rpc('pha_gate_check', {'p_code_version': code, 'p_force': os.environ.get('PHA_FORCE') == 'true'})
     output(changed=str(r['changed']).lower(), fp=r['fp'], started=r['started'])
     print('Inputs changed: running the audit.' if r['changed'] else 'Nothing changed since the last successful run: skipped.')
+    if not r['changed'] and os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f: f.write('## Pharmacy audit: skipped\n\nNothing changed since the last successful run. Tick **force** to run it anyway.\n')
 else:
     saved = rpc('pha_gate_commit', {'p_fp': os.environ['FP'], 'p_since': os.environ['STARTED']})
     print('Saved.' if saved else 'No finished run found: the next run will try again.')

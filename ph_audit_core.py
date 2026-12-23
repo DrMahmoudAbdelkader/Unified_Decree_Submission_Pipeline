@@ -124,9 +124,10 @@ def _detail(p):
         bills.append({'date': _d(b['d']), 'receipt': b.get('receipt'), 'item': b.get('item'), 'qty': round(b['q'], 3), 'value': round(b['v'], 2), 'unused_qty': round(max(0.0, b.get('left', 0)), 3)})
     return {'disp': disp, 'bills': bills, 'notes': p['notes']}
 
-def audit(disp, billed, unmapped=None, today=None):
+def audit(disp, billed, unmapped=None, today=None, context=None):
     """disp: nid, med_key, date, value, quantity, pharmacy, patient_name, patient_code [, unique_name]
     billed: nid, med_key, date, value, qty [, item, receipt] ; unmapped: claimed lines with no medication key (nid, date, value, qty, item, receipt)
+    context: {d0, d1, billed_keys, reach} of the WHOLE audit, given when only some of the patients are passed in (a shard)
     -> (disp + unbilled [confirmed unclaimed value] / review [doubtful unclaimed value], findings)"""
     disp, billed = disp.reset_index(drop=True), billed.reset_index(drop=True)
     unb, rev = [0.0] * len(disp), [0.0] * len(disp)
@@ -141,16 +142,18 @@ def audit(disp, billed, unmapped=None, today=None):
     for i, n, r, c in rows(disp, 'quantity'):
         r.update(i=i, ph=c['pharmacy'][i]); D.setdefault(n, {}).setdefault(c['med_key'][i], []).append(r); who[(n, c['med_key'][i])] = i
     if not D: return disp.assign(unbilled=unb, review=rev), pd.DataFrame(columns=FIND_COLS)
-    d0, d1 = pd.to_datetime(disp.date).min(), pd.to_datetime(disp.date).max()
+    ctx = context or {}
+    d0, d1 = pd.to_datetime(ctx.get('d0') or pd.to_datetime(disp.date).min()), pd.to_datetime(ctx.get('d1') or pd.to_datetime(disp.date).max())
     lo, hi = d0 - pd.Timedelta(days=DATE_TOL), d1 + pd.Timedelta(days=60)          # claims outside the dispensing period belong to dispensings that were not imported
     for _, n, r, c in rows(billed, 'qty'):
         if lo <= r['d'] <= hi: B.setdefault(n, {}).setdefault(c['med_key'][_], []).append(r)
     for _, n, r, c in rows(unmapped, 'qty'):
         if lo <= r['d'] <= hi and r['v'] > 0: L.setdefault(n, []).append(r)
-    billed_keys = set(billed.med_key) if len(billed) else set()
+    billed_keys = (set(billed.med_key) if len(billed) else set()) | set(ctx.get('billed_keys') or ())
     now = pd.Timestamp(today) if today is not None else pd.Timestamp.now().normalize()
     seen = pd.to_datetime(pd.Series([x for t in (billed, unmapped) if t is not None and len(t) for x in t.date], dtype=object)); seen = seen[seen <= now]     # how far the whole ledger reaches
-    due = seen.max() - pd.Timedelta(days=DUE_DAYS) if len(seen) else None
+    reach = pd.Timestamp(ctx['reach']) if ctx.get('reach') else (seen.max() if len(seen) else None)
+    due = reach - pd.Timedelta(days=DUE_DAYS) if reach is not None else None
     found = []
     for n, meds in D.items():
         pairs = {k: _pair(_net(meds.get(k, [])), _net(B.get(n, {}).get(k, []))) for k in sorted(set(meds) | set(B.get(n, {})))}
@@ -208,6 +211,7 @@ def build_summaries(a, ev, b, fi):
     cov = a.groupby(['cat', 'status']).agg(patients=('pkey', 'nunique'), lines=('v', 'size'), value=('v', 'sum')).reset_index().round(2)
     pairs = set(zip(ev.nid, ev.med_key)) if len(ev) else set()
     bm = b[[p in pairs for p in zip(b.nid, b.med_key)]] if len(b) and pairs else b.iloc[0:0]
+    if 'lines' not in bm: bm = bm.assign(lines=1)                      # a sharded run passes one summed row per patient and medication
     ph = a.groupby('pkey').agg(national_id=('nid', 'first'), patient_code=('patient_code', 'last'), patient_name=('patient_name', 'last'), fin_category=('cat', 'first'), scope=('scope', 'first'),
         lines=('v', 'size'), items=('med_key', lambda s: s.dropna().nunique()), dispensed_value=('v', 'sum'), first_date=('date', 'min'), last_date=('date', 'max'),
         pharmacies=('pharmacy', lambda s: ', '.join(sorted(set(s))))).reset_index()
@@ -222,7 +226,7 @@ def build_summaries(a, ev, b, fi):
         ex = a[a.status == 'audited'].groupby('med_key').unique_name.first()
         it = ev.groupby('med_key').agg(lines=('value', 'size'), patients=('nid', 'nunique'), dispensed_value=('value', 'sum'), unbilled_value=('unbilled', 'sum'), review_value=('review', 'sum')).reset_index()
         it['example'] = it.med_key.map(ex); it['billed_value'] = it.med_key.map(bm.groupby('med_key').value.sum()).fillna(0.0) if len(bm) else 0.0
-        it['billed_lines'] = it.med_key.map(bm.groupby('med_key').size()).fillna(0).astype(int) if len(bm) else 0
+        it['billed_lines'] = it.med_key.map(bm.groupby('med_key').lines.sum()).fillna(0).astype(int) if len(bm) else 0
         it['findings'] = it.med_key.map(fi.groupby('med_key').size()).fillna(0).astype(int) if len(fi) else 0
         for c in ('dispensed_value', 'billed_value', 'unbilled_value', 'review_value'): it[c] = it[c].round(2)
     a['month'] = a.date.astype(str).str[:7] + '-01'

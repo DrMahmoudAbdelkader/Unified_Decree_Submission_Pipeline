@@ -5,6 +5,7 @@ from urllib.parse import quote
 import numpy as np
 import pandas as pd
 import ph_audit_core as C
+import ph_audit_report as P
 
 NID = re.compile(r'^\d{14}$')
 WAITS = (5, 20, 60)        # seconds between retries: a 504 means the database is busy, and a few seconds is not enough for it to recover
@@ -46,6 +47,10 @@ def wire(rows):
 
 def records(df): return [{k: py(v) for k, v in r.items()} for r in df.to_dict('records')]
 
+def private(text):
+    """error texts end up in the public run log: no national id in them"""
+    return re.sub(r'(?<!\d)\d{14}(?!\d)', '*' * 14, text)
+
 class Rest:
     def __init__(self):
         import requests
@@ -57,7 +62,7 @@ class Rest:
             try:
                 r = self.rq.request(m, f'{self.url}/{path}', headers=hdr, timeout=180, **kw)
                 if r.status_code >= 500 and t < len(WAITS): time.sleep(WAITS[t]); continue
-                if r.status_code >= 400: raise ApiError(f'{m} {path[:140]} -> HTTP {r.status_code}: {str(r.text)[:600]}')
+                if r.status_code >= 400: raise ApiError(private(f'{m} {path[:140]} -> HTTP {r.status_code}: {str(r.text)[:600]}'))
                 return r
             except (self.rq.ConnectionError, self.rq.Timeout):
                 if t == len(WAITS): raise
@@ -96,6 +101,9 @@ class Rest:
             if not p: return rows
             rows += p; last = p[-1][keyset] if keyset else None
             if len(p) < page: return rows
+    def first(self, path):
+        """exactly one request for at most one row (get_all pages on until a page comes back short)"""
+        return self._do('GET', path + '&limit=1').json()[:1]
     def post(self, table, rows, on_conflict=None, batch=1000):
         for i in range(0, len(rows), batch):
             self._do('POST', table + (f'?on_conflict={on_conflict}' if on_conflict else ''), data=wire(rows[i:i + batch]),
@@ -112,8 +120,8 @@ class Sample:
         if not cand: raise RuntimeError('test mode: no national id in the latest dispensing lines')
         hit = db._do('GET', f"audit_sf_service_lines?select=patient_id&cat=eq.drug&removed_at=is.null&patient_id=in.({','.join(cand)})&limit=1000").json()
         billed = {str(r['patient_id']) for r in hit}
-        self.ids = ([c for c in cand if c in billed] or cand)[:n]
-        log(f'TEST MODE: {len(self.ids)} patient(s), nothing will be saved')
+        self.asked = n; self.ids = ([c for c in cand if c in billed] or cand)[:min(n * 8, 200)]      # most patients have no finding: examine more than asked
+        log(f'TEST MODE: examining {len(self.ids)} patient(s) to show {n} with findings, nothing will be saved')
     def check_full_query(self, a, b):
         """two small pages of the FULL run's ledger query: its speed and its cursor are what the sample filter would otherwise hide"""
         q = (f'audit_sf_service_lines?select=line_key,piece_no,service_date&cat=eq.drug&removed_at=is.null&service_date=gte.{a}&service_date=lte.{b}'
@@ -129,18 +137,19 @@ class Sample:
         if tb == 'pha_runs': return [{'id': 0}] if path.startswith('pha_runs?select=id&') else []
         if tb == 'pha_dispensings': path += f'&national_id=in.({ids})'
         if tb in ('audit_sf_service_lines', 'audit_sf_receipts'): path += f'&patient_id=in.({ids})'
+        if tb == 'pha_findings': path += f'&national_id=in.({ids})'
         t = time.time(); rows = self.db.get_all(path, keyset=keyset, page=page)
         self.log(f'read {tb}: {len(rows)} rows in {time.time() - t:.1f}s'); return rows
     def post(self, table, rows, on_conflict=None, batch=1000): wire(rows); self.log(f'would write {table}: {len(rows)} rows')
     def patch(self, table, filt, body): wire(body)
     def delete(self, table, filt): pass
 
-def load_inputs(db, log=print):
+def load_inputs(db, log=print, ledger=True):
     disp = pd.DataFrame(db.get_all('pha_dispensings?select=id,patient_code,national_id,patient_name,unique_name,quantity,disp_date,pharmacy,total', keyset='id'))
     mp = pd.DataFrame(db.get_all('pharmacy_patient_code_mapping?select=patient_code,patient_id,national_id_raw', keyset=None))
     pt = pd.DataFrame(db.get_all('patients?select=id,national_id,bconnect_id,financial_state', keyset='id'))      # bconnect_id = the pharmacy system's own patient code
     billed, d0, d1 = [], disp.disp_date.min() if len(disp) else None, disp.disp_date.max() if len(disp) else None
-    if len(disp):
+    if len(disp) and ledger:
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
         if hasattr(db, 'check_full_query'): db.check_full_query(a.date(), b.date())
         billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity&cat=eq.drug&removed_at=is.null'
@@ -153,12 +162,11 @@ def load_sf_patients(db):
     rows = db.get_all('audit_sf_receipts?select=patient_id&removed_at=is.null&order=source_site.asc,receipt_id.asc', keyset=None)
     return {re.sub(r'\D', '', str(r['patient_id'])) for r in rows if r.get('patient_id')} - {''}
 
-def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
-    """-> events input, billed input, name map, stats"""
-    st = {'dispensing_lines': int(len(disp))}
+def code_map(mp, pt):
+    """pharmacy patient code -> national id"""
     code2nid = {}
     if len(mp):
-        pid2n = dict(zip(pt.id.astype(str), pt.national_id.astype(str)))
+        pid2n = dict(zip(pt.id.astype(str), pt.national_id.astype(str))) if len(pt) else {}
         for r in mp.itertuples():
             n = pid2n.get(str(r.patient_id)) or str(r.national_id_raw or '')
             if NID.match(n or ''): code2nid[str(r.patient_code).strip()] = n
@@ -166,6 +174,12 @@ def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
         for c, n in zip(pt.bconnect_id, pt.national_id):
             c, n = str(c or '').strip(), str(n or '')
             if c and c.lower() not in ('nan', 'none') and NID.match(n): code2nid.setdefault(re.sub(r'\.0$', '', c), n)
+    return code2nid
+
+def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
+    """-> events input, billed input, name map, stats"""
+    st = {'dispensing_lines': int(len(disp))}
+    code2nid = code_map(mp, pt)
     fin = {}                                            # national id -> financial category (patients.financial_state, kept in step with the category by a trigger)
     if len(pt) and 'financial_state' in pt:
         fin = {str(n): str(c).strip() for n, c in zip(pt.national_id, pt.financial_state) if isinstance(c, str) and c.strip()}
@@ -227,6 +241,31 @@ def preflight(db, log=print):
     if gaps: raise RuntimeError('schema mismatch - ' + ' | '.join(gaps))
 
 # ───── incremental writing: only (patient, medication) pairs whose result changed are written again ─────
+def saved_findings(db, log=print):
+    """the active findings as they are BEFORE this run writes anything (for the report); None when they cannot be read"""
+    try: return db.get_all('pha_findings?select=id,national_id,med_key,outcome,unbilled_value,review_value&active=eq.true', keyset='id')
+    except Exception as ex: log(f'saved findings not readable, no comparison in the report: {ex.__class__.__name__}'); return None
+
+def report(db, fi, previous, st, log=print):
+    """write the run report; a failure here never fails the audit"""
+    try:
+        rows = fi.to_dict('records'); sample = None
+        order = list(dict.fromkeys(r['nid'] for r in rows))                 # engine order: biggest confirmed unclaimed first
+        if isinstance(db, Sample):
+            # show different kinds of outcome, not only the biggest amounts
+            pick = []
+            for kind in P.LABEL:
+                n = next((r['nid'] for r in rows if r['outcome'] == kind and r['nid'] not in pick), None)
+                if n and len(pick) < db.asked: pick.append(n)
+            order = (pick + [n for n in order if n not in pick])[:db.asked]; sample = {'asked': db.asked, 'examined': len(db.ids)}
+        else: order = order[:10]
+        target = os.environ.get('GITHUB_STEP_SUMMARY')
+        show = os.environ.get('PHA_SHOW_IDS') == 'true' or not os.environ.get('GITHUB_ACTIONS')
+        text = P.build(rows, previous, order, st, sample, show)
+        with open(target or 'pha_report.md', 'a' if target else 'w', encoding='utf-8') as f: f.write(text)
+        log('report written to ' + ('the run page (Summary)' if target else 'pha_report.md'))
+    except Exception as ex: log(f'report not written: {ex.__class__.__name__}: {ex}')
+
 def rules_version():
     return hashlib.sha256(b''.join(open(p, 'rb').read() for p in (C.__file__, __file__))).hexdigest()
 
@@ -252,7 +291,8 @@ def by_patient(pairs):
     for n, ks in g.items():
         yield f"national_id=eq.{n}&med_key=in.({quote(','.join(chr(34) + k + chr(34) for k in sorted(ks)), safe=',')})"
 
-def run(db, trigger='schedule', log=print):
+def claim_run(db, trigger, log=print):
+    """-> id of the pha_runs row now marked 'running', or None when there is nothing to do"""
     runs = db.get_all('pha_runs?select=id,status,started_at,requested_at&order=id.desc&limit=1', keyset=None)[:1]
     cur = runs[0] if runs and runs[0]['status'] == 'requested' else None
     if runs and runs[0]['status'] == 'running' and os.environ.get('PHA_SINGLE') == '1':     # the workflow runs one full audit at a time, so this row belongs to a dead run
@@ -269,6 +309,12 @@ def run(db, trigger='schedule', log=print):
     if cur: db.patch('pha_runs', f"id=eq.{cur['id']}", {'status': 'running', 'started_at': now}); rid = cur['id']
     else:
         db.post('pha_runs', [{'status': 'running', 'trigger': trigger, 'started_at': now}]); rid = db.get_all('pha_runs?select=id&order=id.desc&limit=1', keyset=None)[0]['id']
+    return rid
+
+def run(db, trigger='schedule', log=print):
+    rid = claim_run(db, trigger, log)
+    if rid is None: return None
+    now = dt.datetime.utcnow().isoformat() + 'Z'
     try:
         preflight(db, log)
         disp, mp, pt, billed, manual = load_inputs(db, log)
@@ -279,6 +325,7 @@ def run(db, trigger='schedule', log=print):
         d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual, sf, keep)
         if d.empty: raise RuntimeError('no dispensing line belongs to a patient with State Fund receipts - check that the dispensing data carries national ids (existing findings kept)')
         state = None if isinstance(db, Sample) else load_state(db)
+        previous = saved_findings(db, log)
         ev, fi = C.audit(d, b, keep.get('unmapped'))
         fi = C.enrich_findings(fi, ev, b, keep['cat_by_nid'])
         pairs = set(zip(d.nid, d.med_key))
@@ -318,7 +365,8 @@ def run(db, trigger='schedule', log=print):
         if state is not None:                               # remember, only after every result was written
             db.post('pha_pair_state', [{'national_id': n, 'med_key': k, 'fp': fps[(n, k)], 'res': {}} for n, k in dirty], on_conflict='national_id,med_key')
             for flt in by_patient(removed): db.delete('pha_pair_state', flt)
-        db.patch('pha_runs', f'id=eq.{rid}', {'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'stats': st}); log('done', json.dumps(st)); return st
+        db.patch('pha_runs', f'id=eq.{rid}', {'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'stats': st}); log('done', json.dumps(st))
+        report(db, fi, previous, st, log); return st
     except Exception as ex:
         try: db.patch('pha_runs', f'id=eq.{rid}', {'status': 'error', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'error': str(ex)[:900]})
         except Exception as ex2: log(f'could not record the error on run {rid}: {ex2}')     # the database is down: keep the FIRST error as the one reported
