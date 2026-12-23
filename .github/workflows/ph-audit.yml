@@ -41,4 +41,5 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           PHA_TRIGGER: ${{ github.event_name }}
           PHA_SAMPLE: ${{ github.event.inputs.sample }}
+          PHA_SINGLE: "1"
         run: python ph_audit_run.py
