@@ -1,9 +1,7 @@
 """Pharmacy audit - pure matching logic (no network, no files). Used by ph_audit_run.py and unit-tested in tests/test_ph_audit_core.py.
 
-IDEA  Per patient and medication, walk the time line: every dispensing adds its VALUE to a running 'dispensed' total, every State Fund billed line adds
-its value to a running 'billed' total - but a bill is already counted 14 days BEFORE its service date (a bill may follow the dispensing by up to 14 days).
-A dispensing is covered when billed >= dispensed (5 % short-fall tolerated per event). Whatever is not covered is UNBILLED.
-Because the totals run, one bill for two months of tablets covers both months and one bill is never used twice (no double counting).
+IDEA  Per patient and medication every State Fund billed line is used once: it first pays the dispensing nearest to it in date, and what is left covers
+other open dispensings (later ones, or up to 14 days before the bill). Each dispensing reports only ITS OWN shortfall (5 % tolerated).
 A dispensing covered only when the bill window is stretched to 60 days is REVIEW, not unbilled.
 Value (qty x price) is compared, not quantity, so vial / mg / pack unit differences between the pharmacy and the billing staff cannot create false findings."""
 import re
@@ -36,22 +34,32 @@ def map_billed_names(names, keys, manual=None):
         w = set(tokens(n)); hit = next((k for k, ks in kt if ks <= w), None); out[n] = hit
     return out
 
+def _uncovered(dt, dv, bt, bv, window, tol):
+    """allocate billed value to dispensings (every bill is used once) -> what each dispensing is still short of, on its own"""
+    need, left = list(dv), list(bv)
+    def take(i, j):
+        x = max(0.0, min(need[i], left[j])); need[i] -= x; left[j] -= x
+    # 1. each bill first pays the dispensing closest to it in date
+    for _, _, i, j in sorted((abs((bt[j] - dt[i]).days), dt[i], i, j) for i in range(len(dt)) for j in range(len(bt)) if abs((bt[j] - dt[i]).days) <= window): take(i, j)
+    # 2. what is left of a bill covers still-open dispensings, oldest first: later ones (multi-month supply) or up to `window` days before the bill
+    for j in sorted(range(len(bt)), key=lambda j: bt[j]):
+        for i in sorted(range(len(dt)), key=lambda i: dt[i]):
+            if (bt[j] - dt[i]).days <= window: take(i, j)
+    return [0.0 if n <= tol * v + 0.005 else n for n, v in zip(need, dv)]      # short by <= 5 % of this dispensing: covered
+
 def compute(disp, billed, window=WINDOW, review_window=REVIEW_WINDOW, tol=TOL):
-    """disp: nid, med_key, date, value, quantity, pharmacy ;  billed: nid, med_key, date, value  ->  one row per dispensing event with unbilled / review value"""
-    d = disp.assign(kind=1, t=pd.to_datetime(disp.date)); d['v'] = d.value.astype(float)
-    def run(w):
-        b = billed.assign(kind=0, t=pd.to_datetime(billed.date) - pd.Timedelta(days=w)); b['v'] = b.value.astype(float)
-        keys = set(zip(d.nid, d.med_key)); b = b[pd.Series([k in keys for k in zip(b.nid, b.med_key)], index=b.index, dtype=bool)]
-        tl = pd.concat([b[['nid', 'med_key', 't', 'kind', 'v']].assign(pos=-1), d[['nid', 'med_key', 't', 'kind', 'v']].assign(pos=d.index)], ignore_index=True)
-        tl = tl.sort_values(['nid', 'med_key', 't', 'kind'], kind='stable')          # a bill dated on the same day counts first
-        g = tl.groupby(['nid', 'med_key'], sort=False)
-        tl['D'] = (tl.v * tl.kind).groupby([tl.nid, tl.med_key], sort=False).cumsum(); tl['B'] = (tl.v * (1 - tl.kind)).groupby([tl.nid, tl.med_key], sort=False).cumsum()
-        e = tl[tl.kind == 1].copy(); gap = e.D - e.B
-        gap = gap.where(gap > tol * e.v, 0.0)                           # short by <= 5 % of this dispensing: covered (pack rounding)
-        e['unb'] = np.minimum(e.v, np.maximum(0.0, gap)); return e.set_index('pos').unb
-    u14, u60 = run(window), run(review_window)
-    out = d.copy(); out['unbilled'] = u14.reindex(out.index).fillna(0.0).round(2); out['review'] = (u14 - u60).clip(lower=0).reindex(out.index).fillna(0.0).round(2)
-    out['unbilled'] = np.minimum(out.unbilled, out.v); return out.drop(columns=['kind', 't', 'v'])
+    """disp: nid, med_key, date, value, quantity, pharmacy ;  billed: nid, med_key, date, value  ->  one row per dispensing event with unbilled / review value.
+    The two never overlap: unbilled = not covered even by bills up to review_window days later ; review = covered only by those later bills."""
+    bills = {}
+    for n, k, t, v in zip(billed.nid, billed.med_key, pd.to_datetime(billed.date), billed.value.astype(float)):
+        bills.setdefault((n, k), []).append((t, v))
+    out = disp.copy(); unb = pd.Series(0.0, index=out.index); rev = pd.Series(0.0, index=out.index)
+    t_all, v_all = pd.to_datetime(out.date), out.value.astype(float)
+    for key, idx in out.groupby(['nid', 'med_key'], sort=False).groups.items():
+        idx = list(idx); dt = list(t_all.loc[idx]); dv = list(v_all.loc[idx]); bt = [t for t, _ in bills.get(key, [])]; bv = [v for _, v in bills.get(key, [])]
+        short = _uncovered(dt, dv, bt, bv, window, tol); late = _uncovered(dt, dv, bt, bv, review_window, tol)
+        for i, s, l in zip(idx, short, late): unb[i] = min(s, l); rev[i] = max(0.0, s - l)
+    out['unbilled'] = unb.round(2); out['review'] = rev.round(2); return out
 
 def findings(events, billed, threshold=THRESHOLD):
     """aggregate events per patient + medication; a finding needs unbilled value above the threshold (cumulative per patient and medication)."""
