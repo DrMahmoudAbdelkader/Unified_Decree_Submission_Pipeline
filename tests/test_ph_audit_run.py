@@ -1,4 +1,4 @@
-import unittest, json, datetime as dt
+import unittest, unittest.mock, json, datetime as dt
 import numpy as np
 import pandas as pd
 import ph_audit_run as R
@@ -161,4 +161,9 @@ class Run(unittest.TestCase):
         db._do = lambda m, path: Resp([{'national_id': N1}] if path.startswith('pha_disp') else [{'patient_id': N1, 'line_key': 'a', 'piece_no': 0, 'service_date': '2026-05-03'}])
         before = json.dumps(db.t); st = R.run(R.Sample(db, 5, log=lambda *a: None), 'test', log=lambda *a: None)
         self.assertEqual(st['findings'], 1); self.assertEqual(json.dumps(db.t), before)
+    def test_single_runner_closes_a_dead_running_row(self):
+        now = dt.datetime.utcnow().isoformat()
+        db = Fake([D(1, '10', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500)], [L('a', N1, 'Zofran', '2026-05-03', 10)], runs=[{'id': 1, 'status': 'running', 'started_at': now}])
+        with unittest.mock.patch.dict('os.environ', {'PHA_SINGLE': '1'}): self.assertIsNotNone(R.run(db, 'workflow_dispatch', log=lambda *a: None))
+        self.assertEqual([r['status'] for r in db.t['pha_runs']], ['error', 'done'])
 if __name__ == '__main__': unittest.main()
