@@ -60,22 +60,8 @@ def findings(events, billed, threshold=THRESHOLD):
     return g[g.unbilled_value > threshold].sort_values('unbilled_value', ascending=False).reset_index(drop=True)
 
 
-# ───────────── financial category scope + summaries for the module screens ─────────────
+# ───────────── summaries for the module screens (State Fund patient = has a receipt; the financial category is shown for information only) ─────────────
 UNKNOWN_CAT, UNIDENT_CAT = 'غير محدد', 'غير معرّف الهوية'
-SF_LIKE = re.compile(r'state|دولة|الدولة|نفقة|قومي|\bsf\b', re.I)
-
-def sf_like(cat):
-    """first guess for a NEW financial category (a person confirms or changes it in the module: pha_category_scope, source manual)"""
-    return bool(isinstance(cat, str) and SF_LIKE.search(cat))
-
-def in_scope(nid, cat, billed_nids, scope):
-    """is this patient tested against State Fund receipts? A category a person switched OFF is never tested; otherwise anyone with a billed State Fund drug line is,
-    and anyone whose category is switched ON (a State Fund patient with nothing billed at all is the worst case, so it must not be dropped)."""
-    s = (scope or {}).get(cat)
-    if s and s[1] == 'manual' and not s[0]: return False
-    if nid in billed_nids: return True
-    return bool(s[0]) if s else sf_like(cat)
-
 def _s(x): return None if x is None or (isinstance(x, float) and np.isnan(x)) or x is pd.NaT else x
 
 def enrich_findings(fi, ev, b, cat_by_nid):
