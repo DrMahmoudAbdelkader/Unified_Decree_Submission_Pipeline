@@ -10,10 +10,17 @@ NID = re.compile(r'^\d{14}$')
 # every column this runner WRITES; checked against the live tables before any work starts (see preflight)
 EXPECT = {
     'pha_runs': 'status trigger started_at finished_at stats error',
-    'pha_findings': 'national_id med_key patient_name patient_code pharmacies first_date last_date dispensed_value unbilled_value review_value unbilled_events billed_value active run_id',
+    'pha_findings': 'national_id med_key patient_name patient_code pharmacies first_date last_date dispensed_value unbilled_value review_value unbilled_events billed_value active run_id '
+                    'fin_category dispensed_lines billed_lines last_billed_date max_single_value dispensed_qty',
     'pha_events': 'national_id med_key disp_date pharmacy quantity value unbilled review',
     'pha_billed_item_map': 'item_name med_key source updated_at',
     'pha_med_keys': 'med_key example lines value',
+    'pha_billed_item_stats': 'item_name lines value first_date last_date updated_at',
+    'pha_category_scope': 'category audit source updated_at',
+    'pha_coverage': 'category status patients lines value',
+    'pha_patients': 'pat_key national_id patient_code patient_name fin_category scope lines items dispensed_value billed_value unbilled_value review_value findings first_date last_date pharmacies',
+    'pha_item_summary': 'med_key example lines patients dispensed_value billed_value unbilled_value review_value findings billed_lines',
+    'pha_month_summary': 'month pharmacy status lines value unbilled review',
 }
 
 class ApiError(RuntimeError):
@@ -76,7 +83,7 @@ class Rest:
 def load_inputs(db, log=print):
     disp = pd.DataFrame(db.get_all('pha_dispensings?select=id,patient_code,national_id,patient_name,unique_name,quantity,disp_date,pharmacy,total', keyset='id'))
     mp = pd.DataFrame(db.get_all('pharmacy_patient_code_mapping?select=patient_code,patient_id,national_id_raw', keyset=None))
-    pt = pd.DataFrame(db.get_all('patients?select=id,national_id,bconnect_id', keyset='id'))      # bconnect_id = the pharmacy system's own patient code
+    pt = pd.DataFrame(db.get_all('patients?select=id,national_id,bconnect_id,financial_state', keyset='id'))      # bconnect_id = the pharmacy system's own patient code
     billed, d0, d1 = [], disp.disp_date.min() if len(disp) else None, disp.disp_date.max() if len(disp) else None
     if len(disp):
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
@@ -85,7 +92,11 @@ def load_inputs(db, log=print):
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
     return disp, mp, pt, pd.DataFrame(billed), manual
 
-def prepare(disp, mp, pt, billed, manual):
+def load_scope(db):
+    """{financial category: (tested against State Fund receipts?, 'auto' | 'manual')}"""
+    return {r['category']: (bool(r['audit']), r.get('source') or 'auto') for r in db.get_all('pha_category_scope?select=category,audit,source', keyset=None)}
+
+def prepare(disp, mp, pt, billed, manual, scope=None, keep=None):
     """-> events input, billed input, name map, stats"""
     st = {'dispensing_lines': int(len(disp))}
     code2nid = {}
@@ -98,8 +109,19 @@ def prepare(disp, mp, pt, billed, manual):
         for c, n in zip(pt.bconnect_id, pt.national_id):
             c, n = str(c or '').strip(), str(n or '')
             if c and c.lower() not in ('nan', 'none') and NID.match(n): code2nid.setdefault(re.sub(r'\.0$', '', c), n)
-    d = disp.copy(); d['nid'] = [n if isinstance(n, str) and NID.match(n) else code2nid.get(str(c).strip()) for n, c in zip(d.national_id, d.patient_code)]
-    st['unidentified_lines'] = int(d.nid.isna().sum()); d = d[d.nid.notna()]
+    fin = {}                                            # national id -> financial category (patients.financial_state, kept in step with the category by a trigger)
+    if len(pt) and 'financial_state' in pt:
+        fin = {str(n): str(c).strip() for n, c in zip(pt.national_id, pt.financial_state) if isinstance(c, str) and c.strip()}
+    a = disp.copy(); a['nid'] = [n if isinstance(n, str) and NID.match(n) else code2nid.get(str(c).strip()) for n, c in zip(a.national_id, a.patient_code)]
+    billed_nids = set(billed.patient_id.astype(str)) if len(billed) else set()          # anyone with a billed State Fund drug line
+    a['cat'] = [C.UNIDENT_CAT if not isinstance(n, str) else fin.get(n, C.UNKNOWN_CAT) for n in a.nid]
+    cache = {}
+    def scoped(n, c):
+        k = (n in billed_nids, c)
+        if k not in cache: cache[k] = C.in_scope(n if k[0] else '', c, billed_nids, scope)
+        return cache[k]
+    a['scope'] = ['unidentified' if not isinstance(n, str) else ('audited' if scoped(n, c) else 'out_of_scope') for n, c in zip(a.nid, a.cat)]
+    st['unidentified_lines'] = int((a.scope == 'unidentified').sum()); d = a[a.scope != 'unidentified'].copy()
     st['no_unique_name_lines'] = int(d.unique_name.isna().sum() + (d.unique_name.astype(str).str.strip() == '').sum())    # raw-built rows whose item is not in the catalogue yet
     d['med_key'] = d.unique_name.map(C.med_key); st['no_key_lines'] = int(d.med_key.isna().sum()); d = d[d.med_key.notna()]
     d['value'] = pd.to_numeric(d.total, errors='coerce'); st['unpriced_lines'] = int(d.value.isna().sum()); d = d[d.value.notna() & (d.value > 0)]
@@ -109,9 +131,24 @@ def prepare(disp, mp, pt, billed, manual):
     b = billed.assign(med_key=billed.item_name.map(nmap)) if len(billed) else pd.DataFrame(columns=['patient_id', 'item_name', 'service_date', 'value', 'med_key'])
     st['billed_lines'] = int(len(b)); st['billed_unmapped_lines'] = int(b.med_key.isna().sum()); b = b[b.med_key.notna()].rename(columns={'patient_id': 'nid', 'service_date': 'date'})
     b['value'] = pd.to_numeric(b.value, errors='coerce').fillna(0); b['nid'] = b.nid.astype(str)
-    sf = set(b.nid) | (set(billed.patient_id.astype(str)) if len(billed) else set())               # State Fund patients = anyone with a billed drug line
-    st['dispensed_no_sf_billing_value'] = round(float(d[~d.nid.isin(sf)].value.sum()), 2); d = d[d.nid.isin(sf)]
+    st['dispensed_no_sf_billing_value'] = round(float(d[d.scope == 'out_of_scope'].value.sum()), 2)      # not tested: category not switched on and no State Fund drug billing
+    st['out_of_scope_lines'] = int((d.scope == 'out_of_scope').sum()); st['out_of_scope_patients'] = int(d[d.scope == 'out_of_scope'].nid.nunique())
+    st['sf_category_without_billing_patients'] = int(d[(d.scope == 'audited') & ~d.nid.isin(billed_nids)].nid.nunique())    # tested although NOTHING is billed to them
+    if keep is not None:
+        full = disp.copy(); full['nid'] = a.nid; full['cat'] = a.cat; full['scope'] = a.scope; full['med_key'] = full.unique_name.map(C.med_key)
+        full['value'] = pd.to_numeric(full.total, errors='coerce'); full = full.rename(columns={'disp_date': 'date'})
+        full['status'] = np.select([full.scope == 'unidentified', full.med_key.isna(), full.value.isna() | (full.value <= 0), full.scope == 'out_of_scope'], ['unidentified', 'no_key', 'unpriced', 'out_of_scope'], 'audited')
+        keep.update(all=full, cat_by_nid=fin, categories=sorted(set(a.cat) - {C.UNIDENT_CAT}), billed_stats=item_stats(billed))
+    d = d[d.scope == 'audited']
     return d.reset_index(drop=True), b.reset_index(drop=True), nmap, keys, st
+
+def item_stats(billed):
+    """per billed item name: lines, value, first / last date - feeds the mapping screen (the old query grouped 460k rows on every open and timed out)"""
+    if not len(billed): return []
+    x = billed.assign(v=pd.to_numeric(billed.value, errors='coerce').fillna(0.0), l=(billed.piece_no == 0).astype(int) if 'piece_no' in billed else 1)
+    g = x.groupby('item_name').agg(lines=('l', 'sum'), value=('v', 'sum'), first_date=('service_date', 'min'), last_date=('service_date', 'max')).reset_index()
+    g['value'] = g.value.round(2); g['lines'] = g.lines.astype(int); g['first_date'] = g.first_date.astype(str).str[:10]; g['last_date'] = g.last_date.astype(str).str[:10]
+    return g.to_dict('records')
 
 def preflight(db, log=print):
     """BEFORE any heavy work: every column the runner writes must exist. One message listing every gap, instead of a 400 per table after minutes of work."""
@@ -142,13 +179,21 @@ def run(db, trigger='schedule', log=print):
         disp, mp, pt, billed, manual = load_inputs(db, log)
         if disp.empty: raise RuntimeError('no dispensing lines imported - nothing to audit (existing findings kept)')
         if billed.empty: raise RuntimeError('no State Fund drug lines read - refusing to flag everything as unbilled (existing findings kept)')
-        d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual)
-        ev = C.compute(d, b); fi = C.findings(ev, b)
-        st.update(events=int(len(ev)), findings=int(len(fi)), unbilled_value=float(fi.unbilled_value.sum()), review_value=float(fi.review_value.sum()), keys=len(keys))
+        scope, keep = load_scope(db), {}
+        d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual, scope, keep)
+        if d.empty: raise RuntimeError('no dispensing line is in scope for the State Fund test - check the category switches on the coverage screen (existing findings kept)')
+        ev = C.compute(d, b); fi = C.enrich_findings(C.findings(ev, b), ev, b, keep['cat_by_nid'])
+        st.update(categories=len(keep['categories']), events=int(len(ev)), findings=int(len(fi)), unbilled_value=float(fi.unbilled_value.sum()), review_value=float(fi.review_value.sum()), keys=len(keys))
         # mapping tables
         db.post('pha_billed_item_map', [{'item_name': n, 'med_key': k, 'source': 'auto', 'updated_at': now} for n, k in nmap.items() if n not in manual], on_conflict='item_name')
         kc = d.groupby('med_key').agg(example=('unique_name', 'first'), lines=('value', 'size'), value=('value', 'sum')).reset_index()
         db.post('pha_med_keys', kc.round(2).to_dict('records'), on_conflict='med_key')
+        newcat = [{'category': c, 'audit': C.sf_like(c), 'source': 'auto', 'updated_at': now} for c in keep['categories'] if c not in scope]        # new category: a guess, a person confirms it on the screen
+        if newcat: db.post('pha_category_scope', newcat, on_conflict='category')
+        if keep['billed_stats']: db.post('pha_billed_item_stats', [{**r, 'updated_at': now} for r in keep['billed_stats']], on_conflict='item_name')
+        sm = C.build_summaries(keep['all'], ev, b, fi.rename(columns={'nid': 'nid'}))
+        for tb, flt in (('pha_coverage', 'category=not.is.null'), ('pha_patients', 'pat_key=not.is.null'), ('pha_item_summary', 'med_key=not.is.null'), ('pha_month_summary', 'month=not.is.null')):
+            db.delete(tb, flt); db.post(tb, sm[tb])
         # findings: computed columns only - status / note / reviewed_* stay as the reviewer left them
         rows = records(fi.rename(columns={'nid': 'national_id'}).assign(active=True, run_id=rid).astype({'first_date': str, 'last_date': str}))
         db.post('pha_findings', rows, on_conflict='national_id,med_key')

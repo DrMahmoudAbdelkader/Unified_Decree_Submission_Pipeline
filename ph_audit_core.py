@@ -58,3 +58,71 @@ def findings(events, billed, threshold=THRESHOLD):
     bv = billed.groupby(['nid', 'med_key']).value.sum().rename('billed_value'); g = g.join(bv, on=['nid', 'med_key']); g['billed_value'] = g.billed_value.fillna(0.0)
     for c in ('dispensed_value', 'unbilled_value', 'review_value', 'billed_value'): g[c] = g[c].round(2)
     return g[g.unbilled_value > threshold].sort_values('unbilled_value', ascending=False).reset_index(drop=True)
+
+
+# ───────────── financial category scope + summaries for the module screens ─────────────
+UNKNOWN_CAT, UNIDENT_CAT = 'غير محدد', 'غير معرّف الهوية'
+SF_LIKE = re.compile(r'state|دولة|الدولة|نفقة|قومي|\bsf\b', re.I)
+
+def sf_like(cat):
+    """first guess for a NEW financial category (a person confirms or changes it in the module: pha_category_scope, source manual)"""
+    return bool(isinstance(cat, str) and SF_LIKE.search(cat))
+
+def in_scope(nid, cat, billed_nids, scope):
+    """is this patient tested against State Fund receipts? A category a person switched OFF is never tested; otherwise anyone with a billed State Fund drug line is,
+    and anyone whose category is switched ON (a State Fund patient with nothing billed at all is the worst case, so it must not be dropped)."""
+    s = (scope or {}).get(cat)
+    if s and s[1] == 'manual' and not s[0]: return False
+    if nid in billed_nids: return True
+    return bool(s[0]) if s else sf_like(cat)
+
+def _s(x): return None if x is None or (isinstance(x, float) and np.isnan(x)) or x is pd.NaT else x
+
+def enrich_findings(fi, ev, b, cat_by_nid):
+    """add category + counts that let the screen sort / filter findings: dispensed lines, billed lines, last bill date, biggest single dispensing, quantity"""
+    if fi.empty:
+        for c in ('fin_category', 'dispensed_lines', 'billed_lines', 'last_billed_date', 'max_single_value', 'dispensed_qty'): fi[c] = None
+        return fi
+    k = ['nid', 'med_key']
+    e = ev.assign(q=pd.to_numeric(ev.quantity, errors='coerce')).groupby(k).agg(dispensed_lines=('value', 'size'), max_single_value=('value', 'max'), dispensed_qty=('q', 'sum')).reset_index()
+    bb = b.groupby(k).agg(billed_lines=('value', 'size'), last_billed_date=('date', 'max')).reset_index() if len(b) else pd.DataFrame(columns=k + ['billed_lines', 'last_billed_date'])
+    out = fi.merge(e, on=k, how='left').merge(bb, on=k, how='left')
+    out['billed_lines'] = out.billed_lines.fillna(0).astype(int); out['dispensed_lines'] = out.dispensed_lines.fillna(0).astype(int)
+    out['max_single_value'] = out.max_single_value.round(2); out['dispensed_qty'] = out.dispensed_qty.round(3)
+    out['last_billed_date'] = [None if _s(x) is None else str(x)[:10] for x in out.last_billed_date]
+    out['fin_category'] = out.nid.map(lambda n: cat_by_nid.get(n) or UNKNOWN_CAT); return out
+
+def build_summaries(a, ev, b, fi):
+    """a: EVERY dispensing line (nid, patient_code, patient_name, pharmacy, date, value, med_key, unique_name, cat, status, scope) ; ev: audited events ; b: billed lines ; fi: findings.
+    -> record lists for pha_coverage, pha_patients, pha_item_summary, pha_month_summary."""
+    a = a.copy(); a['pharmacy'] = a.pharmacy.where(a.pharmacy.map(lambda x: isinstance(x, str) and x.strip() != ''), '—')
+    a['v'] = pd.to_numeric(a.value, errors='coerce').fillna(0.0); a['pkey'] = [n if isinstance(n, str) else 'code:' + str(c) for n, c in zip(a.nid, a.patient_code)]
+    cov = a.groupby(['cat', 'status']).agg(patients=('pkey', 'nunique'), lines=('v', 'size'), value=('v', 'sum')).reset_index().round(2)
+    pairs = set(zip(ev.nid, ev.med_key)) if len(ev) else set()
+    bm = b[[p in pairs for p in zip(b.nid, b.med_key)]] if len(b) and pairs else b.iloc[0:0]
+    ph = a.groupby('pkey').agg(national_id=('nid', 'first'), patient_code=('patient_code', 'last'), patient_name=('patient_name', 'last'), fin_category=('cat', 'first'), scope=('scope', 'first'),
+        lines=('v', 'size'), items=('med_key', lambda s: s.dropna().nunique()), dispensed_value=('v', 'sum'), first_date=('date', 'min'), last_date=('date', 'max'),
+        pharmacies=('pharmacy', lambda s: ', '.join(sorted(set(s))))).reset_index()
+    for col, src, key in (('unbilled_value', ev, 'unbilled'), ('review_value', ev, 'review')):
+        ph[col] = ph.national_id.map(src.groupby('nid')[key].sum()).fillna(0.0) if len(src) else 0.0
+    ph['billed_value'] = ph.national_id.map(bm.groupby('nid').value.sum()).fillna(0.0) if len(bm) else 0.0
+    ph['findings'] = ph.national_id.map(fi.groupby('nid').size()).fillna(0).astype(int) if len(fi) else 0
+    for c in ('dispensed_value', 'billed_value', 'unbilled_value', 'review_value'): ph[c] = ph[c].round(2)
+    ph['first_date'] = ph.first_date.astype(str).str[:10]; ph['last_date'] = ph.last_date.astype(str).str[:10]
+    it = pd.DataFrame(columns=['med_key', 'example', 'lines', 'patients', 'dispensed_value', 'billed_value', 'unbilled_value', 'review_value', 'findings', 'billed_lines'])
+    if len(ev):
+        ex = a[a.status == 'audited'].groupby('med_key').unique_name.first()
+        it = ev.groupby('med_key').agg(lines=('value', 'size'), patients=('nid', 'nunique'), dispensed_value=('value', 'sum'), unbilled_value=('unbilled', 'sum'), review_value=('review', 'sum')).reset_index()
+        it['example'] = it.med_key.map(ex); it['billed_value'] = it.med_key.map(bm.groupby('med_key').value.sum()).fillna(0.0) if len(bm) else 0.0
+        it['billed_lines'] = it.med_key.map(bm.groupby('med_key').size()).fillna(0).astype(int) if len(bm) else 0
+        it['findings'] = it.med_key.map(fi.groupby('med_key').size()).fillna(0).astype(int) if len(fi) else 0
+        for c in ('dispensed_value', 'billed_value', 'unbilled_value', 'review_value'): it[c] = it[c].round(2)
+    a['month'] = a.date.astype(str).str[:7] + '-01'
+    mo = a.groupby(['month', 'pharmacy', 'status']).agg(lines=('v', 'size'), value=('v', 'sum')).reset_index()
+    if len(ev):
+        e = ev.assign(month=ev.date.astype(str).str[:7] + '-01', pharmacy=ev.pharmacy.where(ev.pharmacy.map(lambda x: isinstance(x, str) and x.strip() != ''), '—'), status='audited')
+        mo = mo.merge(e.groupby(['month', 'pharmacy', 'status']).agg(unbilled=('unbilled', 'sum'), review=('review', 'sum')).reset_index(), on=['month', 'pharmacy', 'status'], how='left')
+    else: mo['unbilled'] = 0.0; mo['review'] = 0.0
+    mo['unbilled'] = mo.unbilled.fillna(0.0).round(2); mo['review'] = mo.review.fillna(0.0).round(2); mo['value'] = mo.value.round(2)
+    rec = lambda df: df.to_dict('records')
+    return {'pha_coverage': rec(cov.rename(columns={'cat': 'category'})), 'pha_patients': rec(ph.rename(columns={'pkey': 'pat_key'})), 'pha_item_summary': rec(it), 'pha_month_summary': rec(mo)}
