@@ -38,6 +38,11 @@ class Matching(unittest.TestCase):
         e = C.compute(d, B([])); f = C.findings(e, B([])); self.assertEqual(list(f.nid), ['1']); self.assertEqual(f.unbilled_value.iloc[0], 480.0)     # four small ones add up; 150 stays below 200
     def test_order_of_input_rows_is_irrelevant(self):
         d = [('1', 'X', '2026-06-01', 100, 1, 'A'), ('1', 'X', '2026-05-01', 100, 1, 'A')]; self.assertEqual(sorted(run(d, [('1', 'X', '2026-05-02', 100)])[0]), [0.0, 100.0])
+    def test_a_shortfall_is_reported_once_not_on_every_later_dispensing(self):
+        d = [('1', 'X', f'2026-0{m}-01', 100, 1, 'A') for m in range(1, 6)]
+        b = [('1', 'X', '2026-01-01', 60)] + [('1', 'X', f'2026-0{m}-01', 100) for m in (2, 4, 5)]
+        self.assertEqual(run(d, b)[0], [40.0, 0.0, 100.0, 0.0, 0.0])
+
 class MissingValues(unittest.TestCase):
     def test_finding_survives_a_missing_pharmacy(self):
         # REGRESSION: sorted(set(...)) over a mix of text and NaN raised TypeError and the whole audit crashed
