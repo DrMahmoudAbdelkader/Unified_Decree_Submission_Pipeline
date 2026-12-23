@@ -101,6 +101,9 @@ class Rest:
             if not p: return rows
             rows += p; last = p[-1][keyset] if keyset else None
             if len(p) < page: return rows
+    def rpc(self, fn, body=None):
+        """call a database function (the plan job uses one aggregate instead of downloading every dispensing line)"""
+        return self._do('POST', f'rpc/{fn}', data=json.dumps(body or {})).json()
     def first(self, path):
         """exactly one request for at most one row (get_all pages on until a page comes back short)"""
         return self._do('GET', path + '&limit=1').json()[:1]

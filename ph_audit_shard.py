@@ -2,7 +2,7 @@
 Every patient belongs to exactly one shard, so the result is the same as in one job. A shard reads ONLY its patients' dispensings and ledger lines.
 What the jobs hand to each other goes through the table pha_shard_io, never through workflow artifacts (patient data, public repository).
 Usage: python ph_audit_shard.py plan | shard | finish | fail      Env: SHARDS, SHARD_INDEX, RUN_ID"""
-import os, sys, json, datetime as dt
+import os, re, sys, json, time, datetime as dt
 from urllib.parse import quote
 import pandas as pd
 import ph_audit_core as C
@@ -32,36 +32,61 @@ def split(weights, n):
 def fail(db, rid, message):
     db.patch('pha_runs', f'id=eq.{rid}&status=eq.running', {'status': 'error', 'finished_at': now(), 'error': R.private(message)[:900]})
 
+def plan_facts(db, log=print):
+    """What the plan needs, WITHOUT reading the dispensing lines: pairs (national id as typed, pharmacy code, lines), the distinct Unique Names, the date range and the State Fund patients.
+    One database aggregate (supabase/pha_plan_facts.sql) answers it in seconds. If the function is not installed yet, the lines are read as before (slow) so a run never fails for that."""
+    try: f = db.rpc('pha_plan_facts')
+    except R.ApiError as ex:
+        if 'PGRST202' not in str(ex) and 'HTTP 404' not in str(ex): raise
+        f = None
+    if f is not None:
+        pairs = pd.DataFrame(f['pairs'], columns=['national_id', 'patient_code', 'n']); sf = {re.sub(r'\D', '', str(x)) for x in f['sf']} - {''}
+        return dict(pairs=pairs, names=list(f['names']), d0=f['d0'], d1=f['d1'], lines=int(f['lines']), sf=sf, mode='aggregate')
+    log('pha_plan_facts is not installed - reading every dispensing line instead (slow). Run supabase/pha_plan_facts.sql once.')
+    disp = pd.DataFrame(db.get_all('pha_dispensings?select=id,patient_code,national_id,unique_name,disp_date', keyset='id'), columns=['id', 'patient_code', 'national_id', 'unique_name', 'disp_date'])
+    if disp.empty: return dict(pairs=pd.DataFrame(columns=['national_id', 'patient_code', 'n']), names=[], d0=None, d1=None, lines=0, sf=R.load_sf_patients(db), mode='lines')
+    nid = [x if isinstance(x, str) and x != '' else None for x in disp.national_id]
+    code = [x.strip() if isinstance(x, str) and x.strip() else None for x in disp.patient_code]
+    g = pd.DataFrame({'national_id': nid, 'patient_code': code}).groupby(['national_id', 'patient_code'], dropna=False).size().rename('n').reset_index()
+    names = sorted({x for x in disp.unique_name if isinstance(x, str)})
+    return dict(pairs=g, names=names, d0=str(disp.disp_date.min()), d1=str(disp.disp_date.max()), lines=int(len(disp)), sf=R.load_sf_patients(db), mode='lines')
+
 def plan(db, shards, trigger='workflow_dispatch', log=print):
     """-> (run id, number of shards) ; (None, 0) when another run is active"""
     rid = R.claim_run(db, trigger, log)
     if rid is None: return None, 0
+    t0 = time.time(); lap = lambda what: log(f'  plan {time.time() - t0:5.1f}s  {what}')
     try:
         R.preflight(db, log)
-        disp, mp, pt, _, manual = R.load_inputs(db, log, ledger=False)
-        if disp.empty: raise RuntimeError('no dispensing lines imported - nothing to audit (existing findings kept)')
-        d0, d1 = pd.Timestamp(disp.disp_date.min()), pd.Timestamp(disp.disp_date.max())
+        facts = plan_facts(db, log); lap(f"{facts['lines']} dispensing lines counted ({facts['mode']})")
+        if not facts['lines']: raise RuntimeError('no dispensing lines imported - nothing to audit (existing findings kept)')
+        d0, d1 = pd.Timestamp(facts['d0']), pd.Timestamp(facts['d1'])
         top = min(pd.Timestamp.now().normalize(), d1 + pd.Timedelta(days=75)).date()
         last = db.first(f'audit_sf_service_lines?select=service_date&cat=eq.drug&removed_at=is.null&service_date=lte.{top}&order=service_date.desc')
         if not last: raise RuntimeError('no State Fund drug lines read - refusing to flag everything as unbilled (existing findings kept)')
         items = [r['item_name'] for r in db.get_all('pha_billed_item_stats?select=item_name&order=item_name.asc', keyset=None) if r.get('item_name')]
         if not items: raise RuntimeError('the billed item list is empty: run the workflow once with shards = 1, then use shards')
-        sf = R.load_sf_patients(db)
-        code2nid = R.code_map(mp, pt); disp['nid'] = resolve(disp, code2nid)
-        keys = sorted({k for k in disp.unique_name.map(C.med_key) if k})
+        mp = pd.DataFrame(db.get_all('pharmacy_patient_code_mapping?select=patient_code,patient_id,national_id_raw', keyset=None))
+        pt = pd.DataFrame(db.get_all('patients?select=id,national_id,bconnect_id,financial_state', keyset='id')); manual = manual_map(db); sf = facts['sf']
+        code2nid = R.code_map(mp, pt); lap(f'{len(code2nid)} patient codes, {len(pt)} patients, {len(sf)} State Fund patients')
+        pairs = facts['pairs'].copy()      # the same rule as ph_audit_run.prepare, applied to the few thousand distinct pairs instead of every line
+        pairs['nid'] = [n if isinstance(n, str) and R.NID.match(n) else code2nid.get(str(c).strip()) for n, c in zip(pairs.national_id, pairs.patient_code)]
+        keys = sorted({k for k in (C.med_key(n) for n in facts['names']) if isinstance(k, str)})       # med_key gives None for a line without a name; never put a missing value in this set
         billed_keys = sorted({k for k in C.map_billed_names(items, keys, manual).values() if k})
-        weights = disp.nid.dropna().value_counts().to_dict()
+        known = pairs[pairs.nid.notna()]; weights = known.groupby('nid').n.sum().to_dict()
+        codes_of = {n: sorted({str(c).strip() for c in g if isinstance(c, str) and c.strip()}) for n, g in known.groupby('nid').patient_code}
         had = db.get_all('pha_findings?select=id,national_id&active=eq.true', keyset='id')
         for n in {n for n in sf if R.NID.match(n)} | {r['national_id'] for r in had}: weights[n] = weights.get(n, 0) + 1     # every ledger patient too: item totals and cleared findings
-        groups = split({str(k): int(v) for k, v in weights.items()}, shards)
+        groups = split({str(k): int(v) for k, v in weights.items()}, shards); lap(f'{len(weights)} patients to audit, split into {len(groups)} shards')
         context = {'d0': str(d0.date()), 'd1': str(d1.date()), 'reach': str(last[0]['service_date'])[:10], 'billed_keys': billed_keys, 'keys': keys}
         db.delete('pha_shard_io', f'run_id=neq.{rid}')
         for i, g in enumerate(groups):
-            own = set(g); codes = sorted({c for c, n in code2nid.items() if n in own} | {str(c).strip() for c in disp.patient_code[disp.nid.isin(own)] if c and str(c).strip()})
+            own = set(g); codes = sorted({c for c, n in code2nid.items() if n in own} | {c for n in own for c in codes_of.get(n, [])})
             prow = pt[pt.national_id.isin(own)] if len(pt) else pt
             db.post('pha_shard_io', [{'run_id': rid, 'shard': i, 'plan': {'nids': sorted(own), 'codes': codes, 'sf': sorted(own & sf), 'context': context,
                                       'code2nid': {c: code2nid[c] for c in codes if c in code2nid}, 'patients': R.records(prow)}, 'result': None}], on_conflict='run_id,shard')
-        log(f'run {rid}: {len(weights)} patients in {len(groups)} shard(s)')
+        load = [sum(weights.get(n, 0) for n in g) for g in groups]
+        lap(f'plans saved; dispensing lines per shard: min {min(load)}, max {max(load)}'); log(f'run {rid}: {len(weights)} patients in {len(groups)} shard(s)')
         return rid, len(groups)
     except Exception as ex:
         fail(db, rid, str(ex)); raise
@@ -144,7 +169,7 @@ def finish(db, rid, log=print):
     try:
         parts = [r['result'] for r in db.get_all(f'pha_shard_io?select=shard,result&run_id=eq.{rid}&order=shard.asc', keyset=None)]
         if not parts or any(x is None for x in parts): raise RuntimeError('a shard did not finish: summary screens left as they were')
-        disp, mp, pt, _, manual = R.load_inputs(db, log, ledger=False)
+        t0 = time.time(); disp, mp, pt, _, manual = R.load_inputs(db, log, ledger=False); log(f'  finish: {len(disp)} dispensing lines read in {time.time() - t0:.0f}s')
         keep = {}; sf = R.load_sf_patients(db) | {n for x in parts for n in x['billed_nids']}
         none = pd.DataFrame(columns=['patient_id', 'item_name', 'service_date', 'value'])
         d, _, _, keys, st = R.prepare(disp, mp, pt, none, manual, sf, keep)
