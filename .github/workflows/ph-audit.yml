@@ -1,5 +1,6 @@
 # Place at: .github/workflows/ph-audit.yml
-# Pharmacy audit: dispensings (imported in the app) vs State Fund receipts. DB only (no SMC login) -> a few minutes.
+# Pharmacy audit: dispensings (imported in the app) vs State Fund receipts. DB only (no SMC login).
+# A full run is split over up to 20 parallel runners (plan -> shards -> finish, ph_audit_shard.py). A test run stays one job.
 #   WHEN IT RUNS   1. right after the nightly "SF receipts sync" finishes (receipts are fresh)   2. every 3 hours: picks up a request made by the module
 #                  (an import, a new item mapping, or the button "مطابقة الآن")   3. manually from the Actions tab
 #   SAFE: one run at a time; writes only pha_* tables; refuses to run when its inputs look empty; reviewers' decisions are never overwritten.
@@ -15,9 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       sample:
-        description: "TEST: number of patients (e.g. 5). Saves nothing. Leave empty for a full run."
+        description: "TEST: number of patients WITH FINDINGS to show (e.g. 5). Saves nothing. Empty = full run."
         required: false
         default: ""
+      shards:
+        description: "Full run: number of parallel runners (1 to 20; 1 = one job, as before)"
+        required: false
+        default: "20"
       force:
         description: "Run the full audit even if nothing changed"
         type: boolean
@@ -28,43 +33,126 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  audit:
+  plan:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    outputs:
+      run_id: ${{ steps.plan.outputs.run_id }}
+      count: ${{ steps.plan.outputs.count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      fp: ${{ steps.gate.outputs.fp }}
+      started: ${{ steps.gate.outputs.started }}
+    env:
+      SHARDS: ${{ github.event.inputs.shards || '20' }}
+      SAMPLE: ${{ github.event.inputs.sample }}
     steps:
       - uses: actions/checkout@v4
       - name: Did anything change?
         id: gate
-        if: ${{ !github.event.inputs.sample }}
+        if: env.SAMPLE == ''
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           PHA_FORCE: ${{ github.event.inputs.force }}
         run: python3 pha_gate.py check
+      - name: Decide
+        run: echo "GO=${{ env.SAMPLE != '' || steps.gate.outputs.changed == 'true' }}" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
-        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+        if: env.GO == 'true'
         with:
           python-version: "3.11"
       - run: pip install --disable-pip-version-check --quiet requests pandas numpy
-        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+        if: env.GO == 'true'
       - name: Unit tests - a broken rule must never write findings
-        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
-        run: python -m unittest tests.test_ph_audit_core tests.test_ph_audit_run
-      - name: Match dispensings against the saved receipts
-        if: github.event.inputs.sample || steps.gate.outputs.changed == 'true'
+        if: env.GO == 'true'
+        run: python -m unittest tests.test_ph_audit_core tests.test_ph_audit_run tests.test_ph_audit_shard
+      - name: Split the patients into shards
+        id: plan
+        if: env.GO == 'true' && env.SAMPLE == '' && env.SHARDS != '1'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PHA_TRIGGER: ${{ github.event_name == 'schedule' && 'workflow_dispatch' || github.event_name }}
+          PHA_SINGLE: "1"
+        run: python ph_audit_shard.py plan
+      - name: One job (test run, or shards = 1)
+        if: env.GO == 'true' && (env.SAMPLE != '' || env.SHARDS == '1')
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           PHA_TRIGGER: ${{ github.event_name == 'schedule' && 'workflow_dispatch' || github.event_name }}
           PHA_SAMPLE: ${{ github.event.inputs.sample }}
           PHA_SINGLE: "1"
+          PHA_SHOW_IDS: ${{ github.event.repository.private }}      # names / full ids on the run page only when the repository is private
           PHA_FORCE: ${{ github.event.inputs.force }}
         run: python ph_audit_run.py
-      - name: Remember what was audited
-        if: ${{ !github.event.inputs.sample && steps.gate.outputs.changed == 'true' }}
+      - name: Remember what was audited (one job)
+        if: env.GO == 'true' && env.SAMPLE == '' && env.SHARDS == '1'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           FP: ${{ steps.gate.outputs.fp }}
           STARTED: ${{ steps.gate.outputs.started }}
         run: python3 pha_gate.py commit
+
+  shard:
+    needs: plan
+    if: needs.plan.outputs.count > 0
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --disable-pip-version-check --quiet requests pandas numpy
+      - name: Audit this shard's patients
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          PHA_FORCE: ${{ github.event.inputs.force }}
+        run: python ph_audit_shard.py shard
+
+  finish:
+    needs: [plan, shard]
+    if: always() && needs.plan.outputs.count > 0
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --disable-pip-version-check --quiet requests pandas numpy
+      - name: Build the summary screens and the run report
+        if: needs.shard.result == 'success'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+          PHA_SHOW_IDS: ${{ github.event.repository.private }}
+        run: python ph_audit_shard.py finish
+      - name: Remember what was audited
+        if: needs.shard.result == 'success'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          FP: ${{ needs.plan.outputs.fp }}
+          STARTED: ${{ needs.plan.outputs.started }}
+        run: python3 pha_gate.py commit
+      - name: Mark the run as failed
+        if: needs.shard.result != 'success'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+        run: |
+          python ph_audit_shard.py fail
+          exit 1
