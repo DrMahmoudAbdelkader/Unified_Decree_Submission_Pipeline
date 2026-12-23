@@ -52,7 +52,7 @@ def compute(disp, billed, window=WINDOW, review_window=REVIEW_WINDOW, tol=TOL):
 
 def findings(events, billed, threshold=THRESHOLD):
     """aggregate events per patient + medication; a finding needs unbilled value above the threshold (cumulative per patient and medication)."""
-    g = events.groupby(['nid', 'med_key']).agg(patient_name=('patient_name', 'last'), patient_code=('patient_code', 'last'), pharmacies=('pharmacy', lambda s: ', '.join(sorted(set(s)))),
+    g = events.groupby(['nid', 'med_key']).agg(patient_name=('patient_name', 'last'), patient_code=('patient_code', 'last'), pharmacies=('pharmacy', lambda s: ', '.join(sorted({x.strip() for x in s if isinstance(x, str) and x.strip()}))),
         first_date=('date', 'min'), last_date=('date', 'max'), dispensed_value=('value', 'sum'), unbilled_value=('unbilled', 'sum'), review_value=('review', 'sum'),
         unbilled_events=('unbilled', lambda s: int((s > 0).sum()))).reset_index()
     bv = billed.groupby(['nid', 'med_key']).value.sum().rename('billed_value'); g = g.join(bv, on=['nid', 'med_key']); g['billed_value'] = g.billed_value.fillna(0.0)

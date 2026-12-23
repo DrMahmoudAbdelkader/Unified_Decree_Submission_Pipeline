@@ -1,10 +1,40 @@
 """Pharmacy audit runner (DB only, no SMC login). Reads pha_dispensings + audit_sf_service_lines, writes pha_findings / pha_events / pha_billed_item_map / pha_med_keys.
 Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY. Safe: never wipes findings when its inputs look empty; review marks (status / note) are never touched."""
-import os, re, sys, json, time, datetime as dt
+import os, re, sys, json, math, time, datetime as dt
+import numpy as np
 import pandas as pd
 import ph_audit_core as C
 
 NID = re.compile(r'^\d{14}$')
+
+# every column this runner WRITES; checked against the live tables before any work starts (see preflight)
+EXPECT = {
+    'pha_runs': 'status trigger started_at finished_at stats error',
+    'pha_findings': 'national_id med_key patient_name patient_code pharmacies first_date last_date dispensed_value unbilled_value review_value unbilled_events billed_value active run_id',
+    'pha_events': 'national_id med_key disp_date pharmacy quantity value unbilled review',
+    'pha_billed_item_map': 'item_name med_key source updated_at',
+    'pha_med_keys': 'med_key example lines value',
+}
+
+class ApiError(RuntimeError):
+    """an HTTP error from the REST layer, WITH PostgREST's own explanation (the bare 'HTTPError 400' hid it)"""
+
+def py(v):
+    """one value -> something JSON can carry. pandas hands over NaN / NaT / pd.NA / numpy scalars; json.dumps writes NaN as the bare token NaN,
+    which is NOT valid JSON, so PostgREST rejects the whole batch with 400 'Empty or invalid json'. Missing -> null."""
+    if v is None or v is pd.NA or v is pd.NaT: return None
+    if isinstance(v, np.generic): v = v.item()
+    if isinstance(v, float): return None if (math.isnan(v) or math.isinf(v)) else v
+    if isinstance(v, (dt.datetime, dt.date)): return v.isoformat()
+    if isinstance(v, dict): return {k: py(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)): return [py(x) for x in v]
+    return v
+
+def wire(rows):
+    """the exact bytes sent to the REST layer; allow_nan=False makes any value py() missed fail HERE with a clear error instead of as a remote 400"""
+    return json.dumps(py(rows), default=str, allow_nan=False)
+
+def records(df): return [{k: py(v) for k, v in r.items()} for r in df.to_dict('records')]
 
 class Rest:
     def __init__(self):
@@ -12,14 +42,22 @@ class Rest:
         self.rq, self.url = requests, os.environ['SUPABASE_URL'].rstrip('/') + '/rest/v1'; k = os.environ['SUPABASE_SERVICE_ROLE_KEY']
         self.H = {'apikey': k, 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json'}
     def _do(self, m, path, **kw):
+        hdr = {**self.H, **kw.pop('headers', {})}                       # built ONCE: the old loop popped the headers on try 1, so a retry lost its Prefer header
         for t in range(4):
             try:
-                r = self.rq.request(m, f'{self.url}/{path}', headers={**self.H, **kw.pop('headers', {})}, timeout=180, **kw)
+                r = self.rq.request(m, f'{self.url}/{path}', headers=hdr, timeout=180, **kw)
                 if r.status_code >= 500 and t < 3: time.sleep(2 * (t + 1)); continue
-                r.raise_for_status(); return r
+                if r.status_code >= 400: raise ApiError(f'{m} {path[:140]} -> HTTP {r.status_code}: {str(r.text)[:600]}')
+                return r
             except (self.rq.ConnectionError, self.rq.Timeout):
                 if t == 3: raise
                 time.sleep(2 * (t + 1))
+    def schema(self):
+        """{table: {columns}} from PostgREST's OpenAPI document; None when this endpoint does not serve it"""
+        try:
+            defs = (self._do('GET', '').json() or {}).get('definitions') or {}
+            return {t: set((d.get('properties') or {}).keys()) for t, d in defs.items()} or None
+        except Exception: return None
     def get_all(self, path, keyset=None, page=1000):
         rows, last = [], None
         while True:
@@ -30,9 +68,9 @@ class Rest:
             if len(p) < page: return rows
     def post(self, table, rows, on_conflict=None, batch=1000):
         for i in range(0, len(rows), batch):
-            self._do('POST', table + (f'?on_conflict={on_conflict}' if on_conflict else ''), data=json.dumps(rows[i:i + batch], default=str),
+            self._do('POST', table + (f'?on_conflict={on_conflict}' if on_conflict else ''), data=wire(rows[i:i + batch]),
                      headers={'Prefer': 'return=minimal' + (',resolution=merge-duplicates' if on_conflict else '')})
-    def patch(self, table, filt, body): self._do('PATCH', f'{table}?{filt}', data=json.dumps(body, default=str), headers={'Prefer': 'return=minimal'})
+    def patch(self, table, filt, body): self._do('PATCH', f'{table}?{filt}', data=wire(body), headers={'Prefer': 'return=minimal'})
     def delete(self, table, filt): self._do('DELETE', f'{table}?{filt}')
 
 def load_inputs(db, log=print):
@@ -75,6 +113,17 @@ def prepare(disp, mp, pt, billed, manual):
     st['dispensed_no_sf_billing_value'] = round(float(d[~d.nid.isin(sf)].value.sum()), 2); d = d[d.nid.isin(sf)]
     return d.reset_index(drop=True), b.reset_index(drop=True), nmap, keys, st
 
+def preflight(db, log=print):
+    """BEFORE any heavy work: every column the runner writes must exist. One message listing every gap, instead of a 400 per table after minutes of work."""
+    sc = db.schema() if hasattr(db, 'schema') else None
+    if not sc: log('schema check skipped (the endpoint serves no OpenAPI document)'); return
+    gaps = []
+    for t, cols in EXPECT.items():
+        if t not in sc: gaps.append(f'{t}: table not exposed'); continue
+        gone = [c for c in cols.split() if c not in sc[t]]
+        if gone: gaps.append(f'{t}: missing column(s) {", ".join(gone)}')
+    if gaps: raise RuntimeError('schema mismatch - ' + ' | '.join(gaps))
+
 def run(db, trigger='schedule', log=print):
     runs = db.get_all('pha_runs?select=id,status,started_at,requested_at&order=id.desc&limit=1', keyset=None)[:1]
     cur = runs[0] if runs and runs[0]['status'] == 'requested' else None
@@ -89,6 +138,7 @@ def run(db, trigger='schedule', log=print):
     else:
         db.post('pha_runs', [{'status': 'running', 'trigger': trigger, 'started_at': now}]); rid = db.get_all('pha_runs?select=id&order=id.desc&limit=1', keyset=None)[0]['id']
     try:
+        preflight(db, log)
         disp, mp, pt, billed, manual = load_inputs(db, log)
         if disp.empty: raise RuntimeError('no dispensing lines imported - nothing to audit (existing findings kept)')
         if billed.empty: raise RuntimeError('no State Fund drug lines read - refusing to flag everything as unbilled (existing findings kept)')
@@ -100,13 +150,13 @@ def run(db, trigger='schedule', log=print):
         kc = d.groupby('med_key').agg(example=('unique_name', 'first'), lines=('value', 'size'), value=('value', 'sum')).reset_index()
         db.post('pha_med_keys', kc.round(2).to_dict('records'), on_conflict='med_key')
         # findings: computed columns only - status / note / reviewed_* stay as the reviewer left them
-        rows = fi.rename(columns={'nid': 'national_id'}).assign(active=True, run_id=rid).astype({'first_date': str, 'last_date': str}).to_dict('records')
+        rows = records(fi.rename(columns={'nid': 'national_id'}).assign(active=True, run_id=rid).astype({'first_date': str, 'last_date': str}))
         db.post('pha_findings', rows, on_conflict='national_id,med_key')
         db.patch('pha_findings', f'or=(run_id.is.null,run_id.neq.{rid})', {'active': False})
         pair = set(zip(fi.nid, fi.med_key)); e = ev[[p in pair for p in zip(ev.nid, ev.med_key)]]; e = e[(e.unbilled > 0) | (e.review > 0)]
         db.delete('pha_events', 'id=gte.0')
         db.post('pha_events', [{'national_id': r.nid, 'med_key': r.med_key, 'disp_date': str(r.date)[:10], 'pharmacy': r.pharmacy, 'quantity': r.quantity, 'value': round(r.value, 2),
-                                'unbilled': r.unbilled, 'review': r.review} for r in e.itertuples()])
+                                'unbilled': r.unbilled, 'review': r.review} for r in e.itertuples()])      # post() turns NaN (e.g. a missing quantity / pharmacy) into null
         db.patch('pha_runs', f'id=eq.{rid}', {'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'stats': st}); log('done', json.dumps(st)); return st
     except Exception as ex:
         db.patch('pha_runs', f'id=eq.{rid}', {'status': 'error', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'error': str(ex)[:900]}); raise
