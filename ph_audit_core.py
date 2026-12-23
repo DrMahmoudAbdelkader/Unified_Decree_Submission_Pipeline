@@ -2,7 +2,7 @@
 
 IDEA  Per patient and medication every State Fund billed line is used once: it first pays the dispensing nearest to it in date, and what is left covers
 other open dispensings (later ones, or up to 14 days before the bill). Each dispensing reports only ITS OWN shortfall (5 % tolerated).
-A dispensing covered only when the bill window is stretched to 60 days is REVIEW, not unbilled.
+A dispensing covered only when the bill window is stretched to 60 days stays in unbilled and is also marked REVIEW.
 Value (qty x price) is compared, not quantity, so vial / mg / pack unit differences between the pharmacy and the billing staff cannot create false findings."""
 import re
 import numpy as np
@@ -49,7 +49,7 @@ def _uncovered(dt, dv, bt, bv, window, tol):
 
 def compute(disp, billed, window=WINDOW, review_window=REVIEW_WINDOW, tol=TOL):
     """disp: nid, med_key, date, value, quantity, pharmacy ;  billed: nid, med_key, date, value  ->  one row per dispensing event with unbilled / review value.
-    The two never overlap: unbilled = not covered even by bills up to review_window days later ; review = covered only by those later bills."""
+    unbilled = not covered within the window ; review = the PART OF unbilled that a bill up to review_window days later would cover."""
     bills = {}
     for n, k, t, v in zip(billed.nid, billed.med_key, pd.to_datetime(billed.date), billed.value.astype(float)):
         bills.setdefault((n, k), []).append((t, v))
@@ -58,7 +58,7 @@ def compute(disp, billed, window=WINDOW, review_window=REVIEW_WINDOW, tol=TOL):
     for key, idx in out.groupby(['nid', 'med_key'], sort=False).groups.items():
         idx = list(idx); dt = list(t_all.loc[idx]); dv = list(v_all.loc[idx]); bt = [t for t, _ in bills.get(key, [])]; bv = [v for _, v in bills.get(key, [])]
         short = _uncovered(dt, dv, bt, bv, window, tol); late = _uncovered(dt, dv, bt, bv, review_window, tol)
-        for i, s, l in zip(idx, short, late): unb[i] = min(s, l); rev[i] = max(0.0, s - l)
+        for i, s, l in zip(idx, short, late): unb[i] = s; rev[i] = max(0.0, s - l)
     out['unbilled'] = unb.round(2); out['review'] = rev.round(2); return out
 
 def findings(events, billed, threshold=THRESHOLD):
