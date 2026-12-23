@@ -153,4 +153,12 @@ class Run(unittest.TestCase):
         db = Db([], [], runs=[{'id': 1, 'status': 'requested'}])
         with self.assertRaises(RuntimeError) as c: R.run(db, log=lambda *a: None)
         self.assertIn('no dispensing lines', str(c.exception))
+    def test_sample_mode_reads_and_never_writes(self):
+        db = Fake([D(1, '10', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500)], [L('a', N1, 'Zofran', '2026-05-03', 10)], runs=[{'id': 1, 'status': 'requested'}])
+        class Resp:
+            def __init__(s, x): s.x = x
+            def json(s): return s.x
+        db._do = lambda m, path: Resp([{'national_id': N1}] if path.startswith('pha_disp') else [{'patient_id': N1, 'line_key': 'a', 'piece_no': 0, 'service_date': '2026-05-03'}])
+        before = json.dumps(db.t); st = R.run(R.Sample(db, 5, log=lambda *a: None), 'test', log=lambda *a: None)
+        self.assertEqual(st['findings'], 1); self.assertEqual(json.dumps(db.t), before)
 if __name__ == '__main__': unittest.main()
