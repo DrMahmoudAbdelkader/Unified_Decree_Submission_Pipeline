@@ -1,11 +1,14 @@
 """Pharmacy audit runner (DB only, no SMC login). Reads pha_dispensings + audit_sf_service_lines, writes pha_findings / pha_events / pha_billed_item_map / pha_med_keys.
 Env: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY. Safe: never wipes findings when its inputs look empty; review marks (status / note) are never touched."""
 import os, re, sys, json, math, time, datetime as dt
+from urllib.parse import quote
 import numpy as np
 import pandas as pd
 import ph_audit_core as C
 
 NID = re.compile(r'^\d{14}$')
+WAITS = (5, 20, 60)        # seconds between retries: a 504 means the database is busy, and a few seconds is not enough for it to recover
+LINE_KEY = ('service_date', 'line_key', 'piece_no')     # cursor for the ledger; matches the index in ph-audit-index.sql
 
 # every column this runner WRITES; checked against the live tables before any work starts (see preflight)
 EXPECT = {
@@ -49,22 +52,42 @@ class Rest:
         self.H = {'apikey': k, 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json'}
     def _do(self, m, path, **kw):
         hdr = {**self.H, **kw.pop('headers', {})}                       # built ONCE: the old loop popped the headers on try 1, so a retry lost its Prefer header
-        for t in range(4):
+        for t in range(len(WAITS) + 1):
             try:
                 r = self.rq.request(m, f'{self.url}/{path}', headers=hdr, timeout=180, **kw)
-                if r.status_code >= 500 and t < 3: time.sleep(2 * (t + 1)); continue
+                if r.status_code >= 500 and t < len(WAITS): time.sleep(WAITS[t]); continue
                 if r.status_code >= 400: raise ApiError(f'{m} {path[:140]} -> HTTP {r.status_code}: {str(r.text)[:600]}')
                 return r
             except (self.rq.ConnectionError, self.rq.Timeout):
-                if t == 3: raise
-                time.sleep(2 * (t + 1))
+                if t == len(WAITS): raise
+                time.sleep(WAITS[t])
     def schema(self):
         """{table: {columns}} from PostgREST's OpenAPI document; None when this endpoint does not serve it"""
         try:
             defs = (self._do('GET', '').json() or {}).get('definitions') or {}
             return {t: set((d.get('properties') or {}).keys()) for t, d in defs.items()} or None
         except Exception: return None
+    def get_after(self, path, cols, page=1000):
+        """cursor paging over several columns: every page starts where the last one ended, so page 200 costs the same as page 1 (offset paging re-reads all earlier rows)"""
+        rows, last = [], None
+        q_ = lambda v: quote('"' + str(v).replace('\\', '\\\\').replace('"', '\\"') + '"', safe='')
+        while True:
+            q = f"{path}&order={','.join(c + '.asc' for c in cols)}&limit={page}"
+            if last:
+                alts = []
+                for i, c in enumerate(cols):
+                    eq = [f'{k}.eq.{q_(last[k])}' for k in cols[:i]] + [f'{c}.gt.{q_(last[c])}']
+                    alts.append(eq[0] if len(eq) == 1 else f"and({','.join(eq)})")
+                q += f"&{cols[0]}=gte.{last[cols[0]]}&or=({','.join(alts)})"
+            try: p = self._do('GET', q).json()
+            except ApiError as ex:
+                if 'HTTP 50' in str(ex) and page > 125: page //= 2; continue      # ask for less and go on from the same place
+                raise
+            rows += p
+            if len(p) < page: return rows
+            last = p[-1]
     def get_all(self, path, keyset=None, page=1000):
+        if isinstance(keyset, tuple): return self.get_after(path, keyset, page)
         rows, last = [], None
         while True:
             q = f'{path}&limit={page}' + (f'&order={keyset}.asc' + (f'&{keyset}=gt.{last}' if last is not None else '') if keyset else f'&offset={len(rows)}')
@@ -86,8 +109,8 @@ def load_inputs(db, log=print):
     billed, d0, d1 = [], disp.disp_date.min() if len(disp) else None, disp.disp_date.max() if len(disp) else None
     if len(disp):
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
-        for m in pd.period_range(a, b, freq='M'):
-            billed += db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,item_name,service_date,value&cat=eq.drug&removed_at=is.null&service_date=gte.{m.start_time.date()}&service_date=lte.{m.end_time.date()}&order=line_key.asc,piece_no.asc')
+        billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,item_name,service_date,value&cat=eq.drug&removed_at=is.null'
+                            f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}', keyset=LINE_KEY)
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
     return disp, mp, pt, pd.DataFrame(billed), manual
 
@@ -199,7 +222,9 @@ def run(db, trigger='schedule', log=print):
                                 'unbilled': r.unbilled, 'review': r.review} for r in e.itertuples()])      # post() turns NaN (e.g. a missing quantity / pharmacy) into null
         db.patch('pha_runs', f'id=eq.{rid}', {'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'stats': st}); log('done', json.dumps(st)); return st
     except Exception as ex:
-        db.patch('pha_runs', f'id=eq.{rid}', {'status': 'error', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'error': str(ex)[:900]}); raise
+        try: db.patch('pha_runs', f'id=eq.{rid}', {'status': 'error', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z', 'error': str(ex)[:900]})
+        except Exception as ex2: log(f'could not record the error on run {rid}: {ex2}')     # the database is down: keep the FIRST error as the one reported
+        raise
 
 if __name__ == '__main__':
     if not os.environ.get('SUPABASE_URL') or not os.environ.get('SUPABASE_SERVICE_ROLE_KEY'): sys.exit('SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set')
