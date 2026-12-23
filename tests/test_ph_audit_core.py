@@ -38,4 +38,10 @@ class Matching(unittest.TestCase):
         e = C.compute(d, B([])); f = C.findings(e, B([])); self.assertEqual(list(f.nid), ['1']); self.assertEqual(f.unbilled_value.iloc[0], 480.0)     # four small ones add up; 150 stays below 200
     def test_order_of_input_rows_is_irrelevant(self):
         d = [('1', 'X', '2026-06-01', 100, 1, 'A'), ('1', 'X', '2026-05-01', 100, 1, 'A')]; self.assertEqual(sorted(run(d, [('1', 'X', '2026-05-02', 100)])[0]), [0.0, 100.0])
+class MissingValues(unittest.TestCase):
+    def test_finding_survives_a_missing_pharmacy(self):
+        # REGRESSION: sorted(set(...)) over a mix of text and NaN raised TypeError and the whole audit crashed
+        d = D([('1', 'X', '2026-06-01', 500, 1, None), ('1', 'X', '2026-06-09', 500, 1, 'Daycare'), ('1', 'X', '2026-06-20', 500, 1, float('nan'))])
+        f = C.findings(C.compute(d, B([])), B([])); self.assertEqual(f.pharmacies.iloc[0], 'Daycare'); self.assertEqual(f.unbilled_value.iloc[0], 1500.0)
+        allnone = D([('2', 'Y', '2026-06-01', 500, 1, None)]); self.assertEqual(C.findings(C.compute(allnone, B([])), B([])).pharmacies.iloc[0], '')
 if __name__ == '__main__': unittest.main()

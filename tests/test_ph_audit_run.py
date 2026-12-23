@@ -1,4 +1,5 @@
-import unittest, datetime as dt
+import unittest, json, datetime as dt
+import numpy as np
 import pandas as pd
 import ph_audit_run as R
 
@@ -6,14 +7,16 @@ class Fake:
     """in-memory stand-in for the REST layer"""
     def __init__(s, disp, billed, mp=(), pt=(), runs=None, manual=()):
         s.t = {'pha_dispensings': list(disp), 'audit_sf_service_lines': list(billed), 'pharmacy_patient_code_mapping': list(mp), 'patients': list(pt), 'pha_runs': list(runs or []),
-               'pha_billed_item_map': list(manual), 'pha_findings': [], 'pha_events': [], 'pha_med_keys': []}; s.log = []
+               'pha_billed_item_map': list(manual), 'pha_findings': [], 'pha_events': [], 'pha_med_keys': []}; s.log = []; s.sch = None
     def get_all(s, path, keyset=None, page=1000):
         tb = path.split('?')[0]; rows = s.t[tb]
         if tb == 'pha_runs': return sorted(rows, key=lambda r: -r['id'])[:1]
         if tb == 'audit_sf_service_lines':
             import re; a, b = re.search(r'service_date=gte\.([\d-]+)', path).group(1), re.search(r'service_date=lte\.([\d-]+)', path).group(1); return [r for r in rows if a <= r['service_date'] <= b]
         return rows
+    def schema(s): return s.sch
     def post(s, table, rows, on_conflict=None, batch=1000):
+        rows = json.loads(R.wire(rows))        # exactly what goes over the wire: NaN must already be null, or this raises (as PostgREST answered 400)
         if table == 'pha_runs': rows = [{**r, 'id': len(s.t['pha_runs']) + 1} for r in rows]
         if on_conflict and table == 'pha_findings':
             ks = on_conflict.split(',')
@@ -64,4 +67,31 @@ class Run(unittest.TestCase):
     def test_poll_without_request_skips_when_a_fresh_run_exists(self):
         db = Fake([D(1, '10', N1, 'X DRUG', '2026-05-01', 500)], [L('a', N1, 'y', '2026-05-01', 1)], runs=[{'id': 1, 'status': 'done', 'finished_at': dt.datetime.utcnow().isoformat() + 'Z'}])
         self.assertIsNone(R.run(db, 'schedule')); self.assertEqual(len(db.t['pha_runs']), 1)
+    def test_missing_patient_code_pharmacy_and_quantity_never_break_the_payload(self):
+        # REGRESSION (first production run, HTTP 400 'Empty or invalid json'): a patient identified by national id has no pharmacy patient code -> NaN -> invalid JSON
+        disp = [dict(D(1, '0', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500), patient_code=None, pharmacy=None, quantity=None), D(2, '10', N1, 'CARBOPLATIN 150MG', '2026-06-01', 500)]
+        billed = [L('b', N1, 'Zofran', '2026-05-03', 10)]
+        db = Fake(disp, billed, runs=[{'id': 1, 'status': 'requested'}]); db.t['audit_sf_service_lines'].append(L('c', N1, 'Carboplatin 450mg vial', '2026-04-01', 1))
+        R.run(db); f = db.t['pha_findings']
+        self.assertEqual(len(f), 1); self.assertEqual(db.t['pha_runs'][0]['status'], 'done')
+        only_null = Fake([dict(D(1, '0', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500), patient_code=None)], [L('c', N1, 'Carboplatin 450mg vial', '2026-04-01', 1)], runs=[{'id': 1, 'status': 'requested'}])
+        R.run(only_null); self.assertIsNone(only_null.t['pha_findings'][0]['patient_code'])                  # null, not the text 'nan' and not a crash
+    def test_wire_never_emits_nan_or_numpy(self):
+        out = R.wire([{'a': float('nan'), 'b': np.int64(3), 'c': pd.NaT, 'd': np.float64('inf'), 'e': pd.NA, 'f': np.float32(1.5), 'g': pd.Timestamp('2026-05-01')}])
+        self.assertEqual(json.loads(out), [{'a': None, 'b': 3, 'c': None, 'd': None, 'e': None, 'f': 1.5, 'g': '2026-05-01T00:00:00'}]); self.assertNotIn('NaN', out)
+    def test_http_error_carries_the_server_explanation(self):
+        class Resp:  status_code = 400; text = '{"code":"PGRST204","message":"Could not find the \'pharmacies\' column of \'pha_findings\'"}'
+        class Rq:
+            ConnectionError = Timeout = OSError
+            def request(self, *a, **k): return Resp()
+        r = R.Rest.__new__(R.Rest); r.rq, r.url, r.H = Rq(), 'http://x/rest/v1', {}
+        with self.assertRaises(R.ApiError) as c: r.post('pha_findings', [{'a': 1}], on_conflict='national_id,med_key')
+        self.assertIn('PGRST204', str(c.exception)); self.assertIn('pha_findings', str(c.exception))
+    def test_schema_mismatch_is_reported_whole_before_any_work(self):
+        db = Fake([D(1, '10', N1, 'X DRUG', '2026-05-01', 500)], [L('a', N1, 'y', '2026-05-01', 1)], runs=[{'id': 1, 'status': 'requested'}])
+        db.sch = {t: set(c.split()) for t, c in R.EXPECT.items()}; db.sch['pha_findings'] -= {'pharmacies', 'billed_value'}; del db.sch['pha_events']
+        with self.assertRaises(RuntimeError) as c: R.run(db)
+        m = str(c.exception); self.assertIn('pharmacies', m); self.assertIn('billed_value', m); self.assertIn('pha_events', m)         # every gap in ONE message
+        self.assertEqual(db.t['pha_runs'][0]['status'], 'error'); self.assertEqual(db.t['pha_findings'], [])
+        db.sch = {t: set(c.split()) for t, c in R.EXPECT.items()}; db.t['pha_runs'].append({'id': 2, 'status': 'requested'}); R.run(db)    # complete schema -> runs
 if __name__ == '__main__': unittest.main()
