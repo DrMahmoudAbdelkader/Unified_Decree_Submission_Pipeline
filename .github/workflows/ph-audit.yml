@@ -13,9 +13,14 @@ on:
   schedule:
     - cron: "20 */3 * * *"
   workflow_dispatch:
+    inputs:
+      sample:
+        description: "TEST: number of patients (e.g. 5). Saves nothing. Leave empty for a full run."
+        required: false
+        default: ""
 
 concurrency:
-  group: pharmacy-audit
+  group: pharmacy-audit${{ github.event.inputs.sample && '-test' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -35,4 +40,5 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           PHA_TRIGGER: ${{ github.event_name }}
+          PHA_SAMPLE: ${{ github.event.inputs.sample }}
         run: python ph_audit_run.py
