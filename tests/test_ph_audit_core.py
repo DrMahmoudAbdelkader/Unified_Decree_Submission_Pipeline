@@ -47,3 +47,13 @@ class Audit(unittest.TestCase):
         f = run([('X', '2026-07-29', 10, 500), ('X', '2026-05-01', 10, 500)], [('X', '2026-05-01', 10, 500)])[1]['X']
         self.assertEqual((f['unbilled_value'], f['review_value']), (0.0, 500.0))
 if __name__ == '__main__': unittest.main()
+
+
+class ClaimedQuantityNotSaved(unittest.TestCase):
+    def test_a_missing_claimed_quantity_is_never_counted_as_zero(self):
+        import pandas as pd, ph_audit_core as C
+        who = dict(nid='1', med_key='X')
+        d = pd.DataFrame([{**who, 'date': f'2026-05-0{i}', 'value': 1000, 'quantity': 1, 'pharmacy': 'A', 'patient_name': 'n', 'patient_code': 'c'} for i in (1, 8)])
+        b = pd.DataFrame([{**who, 'date': '2026-05-01', 'value': 1000, 'qty': 1}, {**who, 'date': '2026-05-08', 'value': 1000, 'qty': None}])
+        ev, fi = C.audit(d, b)
+        self.assertEqual((len(fi), ev.unbilled.sum(), ev.review.sum()), (0, 0.0, 0.0))
