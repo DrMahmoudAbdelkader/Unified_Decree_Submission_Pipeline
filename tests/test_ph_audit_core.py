@@ -46,6 +46,34 @@ class Audit(unittest.TestCase):
     def test_recent_dispensing_is_not_confirmed(self):
         f = run([('X', '2026-07-29', 10, 500), ('X', '2026-05-01', 10, 500)], [('X', '2026-05-01', 10, 500)])[1]['X']
         self.assertEqual((f['unbilled_value'], f['review_value']), (0.0, 500.0))
+class Pooled(unittest.TestCase):
+    def run_line(s, disp, lines):
+        D = pd.DataFrame([dict(nid='1', med_key='X', date=d, value=q * 100, quantity=q, pharmacy='A', patient_name='P', patient_code='1') for d, q in disp])
+        B = []
+        for i, (kind, qty, pieces) in enumerate(lines):
+            for d, part in pieces:
+                B.append(dict(nid='1', med_key='X', date=d, value=part * 100, qty=part if qty else 0, item='X', receipt='R', line_key=f'k{i}', kind=kind, line_qty=qty, line_value=qty * 100 if qty else 3000))
+        um = pd.DataFrame([dict(nid='2', date='2026-11-01', value=1, qty=1, item='z', receipt='z')])
+        fi = C.audit(D, pd.DataFrame(B), um, today='2026-12-24')[1].to_dict('records')
+        return fi[0] if fi else None
+    def gone(s, f): return [(e['date'][5:], e['unclaimed_qty'], e['confirmed']) for e in f['detail']['disp'] if e['unclaimed_qty']]
+    eq = lambda s, q, *dates: ('dates', q, [(d, q / len(dates)) for d in dates])
+    two = ('2026-11-12', '2026-12-03')
+    def test_equal_parts_match(s):
+        s.assertIsNone(s.run_line([('2026-11-12', 2), ('2026-12-03', 2)], [s.eq(4, *s.two)]))
+    def test_uneven_pharmacy_quantities_are_flagged(s):
+        f = s.run_line([('2026-11-12', 3), ('2026-12-03', 1)], [s.eq(4, *s.two)])
+        s.assertEqual((f['outcome'], f['unbilled_value'], f['review_value']), ('date_split', 0.0, 0.0))
+    def test_missing_date_is_named(s):
+        f = s.run_line([('2026-05-01', 30), ('2026-05-10', 30), ('2026-05-20', 30), ('2026-05-28', 30)], [s.eq(90, '2026-05-01', '2026-05-10', '2026-05-20')])
+        s.assertEqual(s.gone(f), [('05-28', 30.0, True)])
+    def test_parts_that_are_not_whole_units_stay_pooled(s):
+        s.assertIsNone(s.run_line([('2026-05-01', 1), ('2026-05-10', 2)], [s.eq(3, '2026-05-01', '2026-05-10')]))
+    def test_old_date_in_the_note_takes_no_quantity(s):
+        s.assertIsNone(s.run_line([('2026-05-01', 30), ('2026-05-10', 30)], [('dates', 60, [('2025-09-03', 20), ('2026-05-01', 20), ('2026-05-10', 20)])]))
+    def test_line_without_quantity_does_not_hide_a_gap(s):
+        f = s.run_line([('2026-05-01', 30), ('2026-05-10', 30), ('2026-05-20', 30)], [('none', 30, [('2026-05-01', 30)]), ('none', 0, [('2026-05-10', 30)])])
+        s.assertEqual(f['outcome'], 'unclaimed'); s.assertEqual(f['unbilled_value'], 0.0); s.assertGreater(f['review_value'], 0)
 if __name__ == '__main__': unittest.main()
 
 
