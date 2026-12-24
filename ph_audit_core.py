@@ -77,7 +77,12 @@ def _pair(D, B):
     if abs(qg) <= EPS: out = 'matched' if abs(vg) <= VALUE_TOL else 'value_diff'
     elif bv > EPS and abs(vg) <= VALUE_TOL: out = 'wrong_qty'
     else: out = 'unclaimed' if qg > 0 else 'overclaimed'
-    return {'D': D, 'B': B, 'dq': dq, 'dv': dv, 'bq': bq, 'bv': bv, 'qg': qg, 'vg': vg, 'outcome': out, 'notes': []}
+    lost = sum(1 for b in B if b['q'] <= EPS and b['v'] > EPS)
+    if lost:                                    # quantity cannot be judged: compare value only, call nothing unclaimed
+        for a in D: a['open'] = 0.0
+        for b in B: b['left'] = 0.0
+        out, qg = ('matched' if abs(vg) <= VALUE_TOL else 'value_diff'), 0.0
+    return {'D': D, 'B': B, 'dq': dq, 'dv': dv, 'bq': bq, 'bv': bv, 'qg': qg, 'vg': vg, 'outcome': out, 'notes': [f'{lost} claimed line(s) have no saved quantity: only the value was compared'] if lost else []}
 
 def _wrong_item(key, p, pairs, loose):
     """unclaimed dispensings explained by a claim of the same value (+/- VALUE_TOL) under another item name, within ITEM_WINDOW days"""

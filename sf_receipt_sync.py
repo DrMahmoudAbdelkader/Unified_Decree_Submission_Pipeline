@@ -562,6 +562,11 @@ def snapshot_step(a, ctx, smc):
 def write_snapshot(store, snap, ctx, state_dir='sf_state'):
     """one row per (day, hospital): a second run on the same day replaces the first; the other site's row is never touched"""
     if not snap: return
+    try:
+        total = float(snap.get('paid_value') or 0) + float(snap.get('unpaid_value') or 0)
+        read = sum(float(v['value'] or 0) for k, v in snap['stages'].items() if k in (ctx.cards_used or []))
+        if total: ctx.log(f"COVERAGE [{ctx.site}]: dashboard total {total:,.0f} | in cards this run follows {read:,.0f} | NOT checked against the ledger {total - read:,.0f}")
+    except Exception as e: ctx.log(f'COVERAGE: not computed ({str(e)[:100]})')
     if not ctx.write: ctx.log('SNAPSHOT: dry run - not written'); return
     try:
         if store.name == 'local':
