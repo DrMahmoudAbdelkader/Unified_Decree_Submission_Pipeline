@@ -161,10 +161,24 @@ def load_inputs(db, log=print, ledger=True):
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
     return disp, mp, pt, pd.DataFrame(billed), manual
 
-def load_sf_patients(db):
-    """THE State Fund rule: whoever has ANY receipt in the saved State Fund receipts is a State Fund patient. -> set of national ids (digits only)"""
+def load_sf_patients(db, log=print):
+    """THE State Fund rule: whoever has ANY receipt in the saved State Fund data is a State Fund patient. -> set of national ids (digits only)
+    Three sources, all read-only, a missing one is only a warning:
+      1. the receipts registry (audit_sf_receipts.patient_id)         - only receipts the dashboard sync has READ carry a patient
+      2. every patient with a stored ledger line of ANY kind / date    - rpc pha_ledger_patients (service-only patients, receipts outside the dispensing window)
+      3. pha_scope_ids: national ids listed by hand as claimed        - patients whose bills are not in the ledger yet (e.g. the claimed-ids list)"""
+    clean = lambda ids: {re.sub(r'\D', '', str(i)) for i in ids if i} - {''}
     rows = db.get_all('audit_sf_receipts?select=patient_id&removed_at=is.null&order=source_site.asc,receipt_id.asc', keyset=None)
-    return {re.sub(r'\D', '', str(r['patient_id'])) for r in rows if r.get('patient_id')} - {''}
+    reg, ledger, listed = clean(r.get('patient_id') for r in rows), set(), set()
+    try:
+        got = db.rpc('pha_ledger_patients')
+        ledger = clean((x.get('patient_id') if isinstance(x, dict) else x) for x in (got or []))
+    except Exception as e: log(f'WARNING: ledger patients not read ({type(e).__name__}: {str(e)[:100]}) - run pha_scope_migration.sql; the registry + billed drug lines decide')
+    try: listed = clean(r.get('national_id') for r in db.get_all('pha_scope_ids?select=national_id', keyset=None))
+    except Exception as e: log(f'note: pha_scope_ids not readable ({type(e).__name__}) - no hand-listed State Fund patients')
+    sf = reg | ledger | listed
+    log(f'State Fund patients: registry {len(reg):,} | ledger {len(ledger):,} | listed {len(listed):,} -> {len(sf):,} together')
+    return sf
 
 def code_map(mp, pt):
     """pharmacy patient code -> national id"""

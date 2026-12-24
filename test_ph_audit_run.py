@@ -181,4 +181,28 @@ class Run(unittest.TestCase):
             text = open(f, encoding='utf-8').read()
             self.assertIn('CARBOPLATIN', text); self.assertIn('2026-05-01', text); self.assertIn('New: **1**', text)
             self.assertEqual((N1 in text, 'P98765' in text, '98765' in text), (show == 'true',) * 3)
+class ScopeSources(unittest.TestCase):
+    """State Fund patients also come from the ledger (any line, any date) and from the hand-listed ids - not only from the receipts registry"""
+    N1, N2, N3, N4 = '29001010101011', '29002020202022', '29003030303033', '29004040404044'
+    def make(self, rpc=True, listed=True):
+        class F2(Fake):
+            def rpc(s, fn, body=None):
+                if not rpc: raise RuntimeError('function missing')
+                return [self_.N2]                 # a patient with ledger lines but no registry row and no drug line in the window
+        self_ = self
+        db = F2([D(1, '10', self.N1, 'CARBOPLATIN 150MG', '2026-05-01', 500), D(2, '11', self.N2, 'CARBOPLATIN 150MG', '2026-05-01', 300),
+                 D(3, '12', self.N3, 'CARBOPLATIN 150MG', '2026-05-01', 200), D(4, '13', self.N4, 'CARBOPLATIN 150MG', '2026-05-01', 100)],
+                [L('a', self.N1, 'Carboplatin 450mg vial', '2026-05-03', 100)], pt=[], receipts=[], runs=[{'id': 1, 'status': 'requested'}])
+        if listed: db.t['pha_scope_ids'] = [{'national_id': self.N3}]
+        return db
+    def test_ledger_and_listed_patients_are_audited(self):
+        db = self.make(); st = R.run(db)
+        f = sorted(x['national_id'] for x in db.t['pha_findings'])
+        self.assertEqual(f, [self.N1, self.N2, self.N3])                       # N1 billed drug, N2 via ledger rpc, N3 via the hand list; N4 stays out of scope
+        self.assertEqual((st['out_of_scope_patients'], st['dispensed_non_sf_value']), (1, 100.0))
+    def test_missing_sources_only_warn(self):
+        logs = []; db = self.make(rpc=False, listed=False); sf = R.load_sf_patients(db, log=logs.append)
+        self.assertEqual(sf, set()); self.assertTrue(any('WARNING' in x for x in logs))
+        st = R.run(self.make(rpc=False, listed=False)); self.assertEqual(st['out_of_scope_patients'], 3)      # as before: only the billed drug line recognises N1
+
 if __name__ == '__main__': unittest.main()
