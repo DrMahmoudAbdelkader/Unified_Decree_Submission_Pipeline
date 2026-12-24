@@ -224,8 +224,7 @@ def with_line_qty(db, rows):
     for i in range(0, len(missing), 80):
         for r in db.get_all('audit_sf_service_lines?select=line_key,piece_no,quantity&piece_no=eq.0&line_key=in.(' + ','.join(missing[i:i + 80]) + ')', keyset='line_key'):
             if r.get('piece_no') == 0: q0[r['line_key']] = r.get('quantity')
-    for r in rows: r['line_qty'] = q0.get(r['line_key'])
-    return rows
+    return [{**r, 'line_qty': q0.get(r['line_key'])} for r in rows]        # copies: the rows that were read are never edited
 
 def piece_qty(billed):
     """the ledger keeps a line's quantity on its first piece only: give every note-dated piece its share (by value)"""
