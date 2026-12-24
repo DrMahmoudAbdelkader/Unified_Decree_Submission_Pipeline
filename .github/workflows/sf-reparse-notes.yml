@@ -1,0 +1,38 @@
+name: SF notes re-split (after a parser fix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Write the changes (off = dry run, report only)'
+        type: boolean
+        default: false
+
+# same group as the daily sync so the two never write the ledger at the same time
+concurrency:
+  group: sf-ledger
+  cancel-in-progress: false
+
+jobs:
+  reparse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pandas openpyxl pyxlsb requests
+      - name: Re-split
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          APPLY: ${{ inputs.apply && '--apply' || '' }}
+        run: python sf_reparse_notes.py $APPLY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sf-reparse-report
+          path: sf_reparse_report.csv
+          if-no-files-found: ignore
+          retention-days: 14
