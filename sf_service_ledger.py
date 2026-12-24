@@ -4,8 +4,8 @@ import re, datetime as dt
 import pandas as pd
 
 AR = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
-PARSER_VERSION = 'v2.2-2026-12-19'     # stored with every reviewed line
-WINDOW_DAYS = 92                    # extra dates must lie within ~3 months of the main dispensing date
+PARSER_VERSION = 'v2.3-2026-12-24'     # stored with every reviewed line
+REVIEW_DAYS = 92                    # a notes date farther than this from the main date is STILL counted, but flagged for manual review
 UNIT_AFTER = re.compile(r'^\s*(?:vial|amp|tab|cap|ml|mg|mcg|iu|cc|gm|g\b|مل|ملجم|جم|امبول|أمبول|فيال|قرص|حقن|شريط|\*|x\b)', re.I)
 QTY_TOK = re.compile(r'عدد\s*(\d+(?:\.\d+)?)\s*\(\s*(\d{1,4})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(\d{2,4}))?\s*\)')
 ISO_TOK = re.compile(r'(?<!\d)(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)')
@@ -43,32 +43,23 @@ def _safe(y, m, d):
     except ValueError: return None
 
 def resolve(main, d, m, y=None):
-    """d/m[/y] -> date nearest to `main` and inside the +-92 day window (else None). Tries d/m first, then m/d."""
-    best = None
-    for dd, mm in ((d, m), (m, d)):
-        if dd == d and mm == m and not (1 <= m <= 12): pass
-        elif dd == m and mm == d and (1 <= m <= 12 and 1 <= d <= 31): break     # d/m is a valid calendar date -> never swap to m/d (Egyptian d/m order)
-        if not (1 <= mm <= 12 and 1 <= dd <= 31): continue
-        if y is not None:
-            yy = y + 2000 if y < 100 else y
-            cands = [_safe(yy, mm, dd)]
-        else:
-            cands = [_safe(main.year + k, mm, dd) for k in (-1, 0, 1)]
-        cands = [c for c in cands if c]
-        if not cands: continue
-        c = min(cands, key=lambda c: abs((c - main).days))
-        if abs((c - main).days) <= WINDOW_DAYS: return c
-        if y is not None:                      # year typed wrong? retry nearest year
-            cc = min([_safe(main.year + k, mm, dd) for k in (-1, 0, 1) if _safe(main.year + k, mm, dd)], key=lambda c: abs((c - main).days), default=None)
-            if cc and abs((cc - main).days) <= WINDOW_DAYS and best is None: best = cc
-    return best
+    """d/m[/y] -> calendar date, or None if it cannot be one. Egyptian d/m order; m/d only when d/m is impossible.
+    No year -> the occurrence nearest to `main`. There is NO distance limit (the caller flags far dates)."""
+    if not (1 <= m <= 12 and 1 <= d <= 31): d, m = m, d
+    near = [c for c in (_safe(main.year + k, m, d) for k in (-1, 0, 1)) if c]
+    best = min(near, key=lambda c: abs((c - main).days), default=None)
+    if y is None: return best
+    typed = _safe(y + 2000 if y < 100 else y, m, d)
+    if typed is None or abs((typed - main).days) <= REVIEW_DAYS: return typed
+    return best if abs((best - main).days) <= REVIEW_DAYS else typed      # year typed wrong -> nearby year
 
 # ── notes parser v2 (12 Dec 2026) ────────────────────────────────────────────────────────────────────────────
 # Rule (user): the dispensing dates of a line = its MAIN date + every date written in the Notes, each counted once
 #   (a notes date equal to the main date is a duplicate, not a second dispensing).  The year comes from the main date.
 # What a "date" is: d/m, d-m, d/m/y, d-m-y, d.m.y (a dot only with a year), ISO y-m-d, and day lists  "2,10,16,23/3/2026" / "14&21/6".
 # What is NOT a date: 1.5, 1/2 vial, 3-4 مرات, 160 mg, prices; stay dates after دخول / خروج (hospital stay, not a dispensing).
-# Dates must lie in 2025-06-01 … today and within ±92 days of the main date, else they are dropped and flagged.
+# Every date between 2025-06-01 and today is counted; more than 92 days from the main date -> counted AND flagged far_date_review.
+# Only impossible dates (31/9, future, before 2025-06-01) are left out, and flagged.
 MIN_VALID = dt.date(2025, 6, 1)
 FREQ_AFTER = re.compile(r'^\s*(?:مرات|مره|مرة|يوميا|يومي|يوم\b|ساعه|ساعات|اسبوع|شهر|حبه|حبة|حبات|قرص|اقراص|أقراص|كبسول|كبسوله|لاصق|لاصقه|وحدة|وحده|جنيه|جم|ملجم|مل\b|فيال|فيل|امبول|أمبول|times|daily|day|hr\b|h\b|vial|amp|tab|cap|ml|mg|mcg|iu|cc|gm|g\b|x\b|%|\*)', re.I)
 DAYWORD_AFTER = re.compile(r'^\s*(?:يوم\b|يوميا|يومي|day\b|daily\b)', re.I)       # the only frequency words that can also be the label of the next date
@@ -120,11 +111,13 @@ def analyse(note, main, force=None):
     def ok(d):
         if d is None: return False
         if d < MIN_VALID or d > today: fl.add('out_of_window_dropped'); return False
+        if abs((d - main).days) > REVIEW_DAYS: fl.add('far_date_review')
         return True
     qt = []
     for m in QTY_TOK.finditer(s):
         d = resolve(main, int(m.group(2)), int(m.group(3)), _year(m.group(4)))
-        if d and ok(d): qt.append((d, float(m.group(1))))
+        if d is None: fl.add('far_or_invalid_dropped')
+        elif ok(d): qt.append((d, float(m.group(1))))
     if qt:
         out.update(kind='qty', toks=qt)
         if any(d.month != main.month or d.year != main.year for d, _ in qt): fl.add('other_month')
@@ -135,7 +128,7 @@ def analyse(note, main, force=None):
     found, cand = [], 0
     for m in ISO_TOK.finditer(s):
         cand += 1; d = _safe(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        if d and abs((d - main).days) <= WINDOW_DAYS and ok(d): found.append(d)
+        if d and ok(d): found.append(d)
         else: fl.add('far_or_invalid_dropped')
     s = ISO_TOK.sub(' ', s)
     def take(day, mon, yr):

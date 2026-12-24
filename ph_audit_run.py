@@ -157,6 +157,7 @@ def load_inputs(db, log=print, ledger=True):
         if hasattr(db, 'check_full_query'): db.check_full_query(a.date(), b.date())
         billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity&cat=eq.drug&removed_at=is.null'
                             f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}', keyset=LINE_KEY)
+        billed = with_line_qty(db, billed)
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
     return disp, mp, pt, pd.DataFrame(billed), manual
 
@@ -215,10 +216,22 @@ def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
     d = d[d.scope == 'audited']
     return d.reset_index(drop=True), b.reset_index(drop=True), nmap, keys, st
 
+def with_line_qty(db, rows):
+    """A line's quantity sits on piece 0. When that piece's date is outside the loaded period, read it separately,
+    otherwise the line's other dates would have no quantity."""
+    q0 = {r['line_key']: r.get('quantity') for r in rows if r.get('piece_no') == 0}
+    missing = sorted({r['line_key'] for r in rows} - set(q0))
+    for i in range(0, len(missing), 80):
+        for r in db.get_all('audit_sf_service_lines?select=line_key,piece_no,quantity&piece_no=eq.0&line_key=in.(' + ','.join(missing[i:i + 80]) + ')', keyset='line_key'):
+            if r.get('piece_no') == 0: q0[r['line_key']] = r.get('quantity')
+    for r in rows: r['line_qty'] = q0.get(r['line_key'])
+    return rows
+
 def piece_qty(billed):
     """the ledger keeps a line's quantity on its first piece only: give every note-dated piece its share (by value)"""
     if 'quantity' not in billed or 'line_key' not in billed: return billed.quantity if 'quantity' in billed else np.nan
-    q = pd.to_numeric(billed.quantity, errors='coerce'); total = billed.line_key.map(q[billed.piece_no == 0].groupby(billed.line_key).first())
+    q = pd.to_numeric(billed.quantity, errors='coerce')
+    total = pd.to_numeric(billed.line_qty, errors='coerce') if 'line_qty' in billed else billed.line_key.map(q[billed.piece_no == 0].groupby(billed.line_key).first())
     if 'line_value' not in billed: return q
     lv = pd.to_numeric(billed.line_value, errors='coerce'); v = pd.to_numeric(billed.value, errors='coerce')
     share = (v / lv).where(lv != 0)

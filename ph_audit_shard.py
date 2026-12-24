@@ -105,7 +105,7 @@ def read_shard(db, p, log=print):
     for c in chunks(p['nids']):
         billed += db.get_all('audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity&cat=eq.drug&removed_at=is.null'
                              f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}&patient_id={inlist(c)}', keyset=R.LINE_KEY)
-    return disp, pd.DataFrame(billed)
+    return disp, pd.DataFrame(R.with_line_qty(db, billed))
 
 def shard(db, rid, index, log=print):
     p = db.get_all(f'pha_shard_io?select=plan&run_id=eq.{rid}&shard=eq.{index}', keyset=None)[0]['plan']
