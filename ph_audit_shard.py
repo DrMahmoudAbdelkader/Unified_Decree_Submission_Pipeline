@@ -103,7 +103,7 @@ def read_shard(db, p, log=print):
     if len(disp): disp = disp[[n in own for n in resolve(disp, p['code2nid'])]].reset_index(drop=True)
     a = pd.Timestamp(ctx['d0']).replace(day=1) - pd.Timedelta(days=75); b = pd.Timestamp(ctx['d1']) + pd.Timedelta(days=75); billed = []
     for c in chunks(p['nids']):
-        billed += db.get_all('audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity&cat=eq.drug&removed_at=is.null'
+        billed += db.get_all('audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity,kind&cat=eq.drug&removed_at=is.null'
                              f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}&patient_id={inlist(c)}', keyset=R.LINE_KEY)
     return disp, pd.DataFrame(R.with_line_qty(db, billed))
 

@@ -37,7 +37,7 @@ def map_billed_names(names, keys, manual=None):
     return out
 
 DATE_TOL, VALUE_TOL, ITEM_WINDOW, DUE_DAYS, PRICE_RATIO, EPS = 2, 100.0, 14, 14, 1.5, 0.005
-OUTCOMES = ('unclaimed', 'wrong_item', 'wrong_qty', 'value_diff', 'overclaimed')
+OUTCOMES = ('unclaimed', 'wrong_item', 'wrong_qty', 'value_diff', 'overclaimed', 'date_split')
 
 def _num(v):
     try: x = float(v)
@@ -54,14 +54,37 @@ def _net(rows):
             if q <= EPS and v <= EPS: break
     return [r for r in pos if r['q'] > EPS or r['v'] > EPS]
 
+def _gap(a, b): return min(abs((d - a['d']).days) for d in b.get('dates') or [b['d']])
+
+def _pool(rows):
+    """A claim line whose note gives dates but no quantities cannot say how much belongs to each date (the stored shares are an equal guess).
+    Such a line is ONE quantity with a list of dates; the dispensings decide how it is used. Lines with stated quantities stay as they are."""
+    out, lines = [], {}
+    for r in rows:
+        if r.get('line') is None or r.get('lq', 0) <= EPS or r.get('lv', 0) <= EPS: out.append(r)
+        else: lines.setdefault(r['line'], []).append(r)
+    for g in lines.values():
+        lq, lv = g[0]['lq'], g[0]['lv']; seen = sum(r['v'] for r in g)
+        guessed = any(r['kind'] == 'dates' for r in g) or (lq == round(lq) and any(abs(r['q'] - round(r['q'])) > EPS for r in g))
+        if not guessed or (len(g) == 1 and seen > lv - 0.01): out += g; continue
+        # hospital rule: a note with dates only means the quantity was dispensed in equal parts. Held only when every date of the line
+        # is inside the loaded dispensings and each part is a whole number of units; anything else stays one pooled quantity.
+        n = round(lv / g[0]['v']) if g[0]['v'] > 0 else 0
+        if (n == len(g) and lq == round(lq) and round(lq) % n == 0 and abs(seen - lv) <= 0.05
+                and max(r['v'] for r in g) - min(r['v'] for r in g) <= 0.01):
+            out += [{**r, 'q': lq / n, 'v': lv / n, 'noq': False, 'split': True} for r in g]; continue
+        ds = sorted(r['d'] for r in g)
+        out.append({**g[0], 'd': ds[0], 'dates': ds, 'q': lq, 'v': lv, 'noq': False, 'outside': seen < lv - 0.05})
+    return out
+
 def _allocate(D, B):
     """place claimed quantity on dispensings: within DATE_TOL days first, then the nearest open one"""
     for r in D: r.update(open=r['q'], cq=0.0, cv=0.0, on=[])
     for b in B: b['left'] = b['q']
-    pairs = sorted((abs((b['d'] - a['d']).days), abs(a['q'] - b['q']), a['d'], i, j) for i, a in enumerate(D) for j, b in enumerate(B))
-    for near in (True, False):
+    pairs = sorted((_gap(a, b), abs(a['q'] - b['q']), a['d'], i, j) for i, a in enumerate(D) for j, b in enumerate(B))
+    for near, pooled in ((True, False), (True, True), (False, False), (False, True)):
         for gap, _, _, i, j in pairs:
-            if (gap <= DATE_TOL) is not near: continue
+            if (gap <= DATE_TOL) is not near or bool(B[j].get('dates')) is not pooled: continue
             a, b = D[i], B[j]; x = min(a['open'], b['left'])
             if x <= EPS: continue
             a['open'] -= x; b['left'] -= x; a['cq'] += x; a['cv'] += x * (b['v'] / b['q']); a['on'].append((b, gap))
@@ -73,16 +96,29 @@ def _mixed(rows):
 def _pair(D, B):
     D.sort(key=lambda r: r['d']); B.sort(key=lambda r: r['d']); _allocate(D, B)
     dq, dv, bq, bv = (sum(r[c] for r in X) for X, c in ((D, 'q'), (D, 'v'), (B, 'q'), (B, 'v')))
+    notes = []
+    for b in B:
+        if not b.get('dates'): continue
+        listed = [a for a in D if _gap(a, b) <= DATE_TOL]
+        if len(listed) > 1:                                  # the line lists several dispensings but does not cover them all: which one is missing is unknown
+            for a in listed:
+                if a['open'] > EPS: a['amb'] = True
+        if b.get('outside') and b['left'] > EPS:             # the rest may belong to a listed date outside the imported dispensings
+            bq -= b['left']; bv -= b['left'] * b['v'] / b['q']; b['left'] = 0.0
+            notes.append(f'receipt {b.get("receipt")}: the note lists a date outside the imported dispensings')
     qg, vg = dq - bq, dv - bv
     if abs(qg) <= EPS: out = 'matched' if abs(vg) <= VALUE_TOL else 'value_diff'
     elif bv > EPS and abs(vg) <= VALUE_TOL: out = 'wrong_qty'
     else: out = 'unclaimed' if qg > 0 else 'overclaimed'
+    # totals agree, but an equal part of a claim line had to be used for a dispensing on another date
+    if out == 'matched' and any(b.get('split') and gap > DATE_TOL for a in D for b, gap in a['on']): out = 'date_split'
     lost = sum(1 for b in B if b['q'] <= EPS and b['v'] > EPS)
-    if lost:                                    # quantity cannot be judged: compare value only, call nothing unclaimed
+    if lost: notes.append(f'{lost} claimed line(s) have no saved quantity')
+    if lost and abs(vg) <= VALUE_TOL:           # value agrees: nothing to claim. A value gap stays visible, as doubtful
         for a in D: a['open'] = 0.0
         for b in B: b['left'] = 0.0
-        out, qg = ('matched' if abs(vg) <= VALUE_TOL else 'value_diff'), 0.0
-    return {'D': D, 'B': B, 'dq': dq, 'dv': dv, 'bq': bq, 'bv': bv, 'qg': qg, 'vg': vg, 'outcome': out, 'notes': [f'{lost} claimed line(s) have no saved quantity: only the value was compared'] if lost else []}
+        out, qg = 'matched', 0.0
+    return {'D': D, 'B': B, 'dq': dq, 'dv': dv, 'bq': bq, 'bv': bv, 'qg': qg, 'vg': vg, 'outcome': out, 'notes': notes}
 
 def _wrong_item(key, p, pairs, loose):
     """unclaimed dispensings explained by a claim of the same value (+/- VALUE_TOL) under another item name, within ITEM_WINDOW days"""
@@ -100,6 +136,7 @@ def _wrong_item(key, p, pairs, loose):
 def _doubts(a, p, key, loose, billed_keys, due):
     why = []
     if a['q'] <= EPS: why.append('dispensed quantity missing')
+    if a.get('amb'): why.append('a claim line lists this date but does not cover every date it lists: which one was missed is unknown')
     if due is not None and a['d'] > due: why.append('dispensed recently, claim may not be due yet')
     if any(r['q'] <= EPS for r in p['B']) or any(r.get('noq') for r in p['B']): why.append('claimed quantity missing')
     if p['bq'] > EPS and p['dq'] > EPS:
@@ -119,14 +156,14 @@ def _detail(p):
     for a in p['D']:
         unit = a['v'] / a['q'] if a['q'] > EPS else 0.0; short = a['open'] * unit
         x = {'date': _d(a['d']), 'pharmacy': a.get('ph'), 'item': a.get('item'), 'qty': round(a['q'], 3), 'value': round(a['v'], 2), 'claimed_qty': round(a['cq'], 3),
-             'claimed_value': round(a['cv'], 2), 'claim_dates': sorted({_d(b['d']) for b, _ in a['on']}), 'receipts': sorted({str(b['receipt']) for b, _ in a['on'] if b.get('receipt')}),
+             'claimed_value': round(a['cv'], 2), 'claim_dates': sorted({_d(min(b.get('dates') or [b['d']], key=lambda d: abs((d - a['d']).days))) for b, _ in a['on']}), 'receipts': sorted({str(b['receipt']) for b, _ in a['on'] if b.get('receipt')}),
              'max_date_gap': max((g for _, g in a['on']), default=None), 'unclaimed_qty': round(a['open'], 3), 'unclaimed_value': round(short, 2),
              'value_diff': round(a['v'] - a['cv'], 2), 'confirmed': bool(a.get('confirmed')), 'doubts': a.get('doubts') or []}
         if a.get('wrong'):
             b, v = a['wrong']; x['wrong_item'] = {'item': b.get('item'), 'date': _d(b['d']), 'receipt': b.get('receipt'), 'value': round(v, 2)}
         disp.append(x)
     for b in p['B']:
-        bills.append({'date': _d(b['d']), 'receipt': b.get('receipt'), 'item': b.get('item'), 'qty': round(b['q'], 3), 'value': round(b['v'], 2), 'unused_qty': round(max(0.0, b.get('left', 0)), 3)})
+        bills.append({'date': ', '.join(_d(d) for d in b.get('dates') or [b['d']]), 'split': 'quantity per date not stated' if b.get('dates') else '', 'receipt': b.get('receipt'), 'item': b.get('item'), 'qty': round(b['q'], 3), 'value': round(b['v'], 2), 'unused_qty': round(max(0.0, b.get('left', 0)), 3)})
     return {'disp': disp, 'bills': bills, 'notes': p['notes']}
 
 def audit(disp, billed, unmapped=None, today=None, context=None):
@@ -150,8 +187,9 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
     ctx = context or {}
     d0, d1 = pd.to_datetime(ctx.get('d0') or pd.to_datetime(disp.date).min()), pd.to_datetime(ctx.get('d1') or pd.to_datetime(disp.date).max())
     lo, hi = d0 - pd.Timedelta(days=DATE_TOL), d1 + pd.Timedelta(days=60)          # claims outside the dispensing period belong to dispensings that were not imported
-    for _, n, r, c in rows(billed, 'qty'):
-        if lo <= r['d'] <= hi: B.setdefault(n, {}).setdefault(c['med_key'][_], []).append(r)
+    for i, n, r, c in rows(billed, 'qty'):
+        if 'line_key' in c: r.update(line=c['line_key'][i], kind=c.get('kind', [None] * (i + 1))[i], lq=_num(c.get('line_qty', [0] * (i + 1))[i]), lv=_num(c.get('line_value', [0] * (i + 1))[i]))
+        if lo <= r['d'] <= hi: B.setdefault(n, {}).setdefault(c['med_key'][i], []).append(r)
     for _, n, r, c in rows(unmapped, 'qty'):
         if lo <= r['d'] <= hi and r['v'] > 0: L.setdefault(n, []).append(r)
     billed_keys = (set(billed.med_key) if len(billed) else set()) | set(ctx.get('billed_keys') or ())
@@ -161,7 +199,7 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
     due = reach - pd.Timedelta(days=DUE_DAYS) if reach is not None else None
     found = []
     for n, meds in D.items():
-        pairs = {k: _pair(_net(meds.get(k, [])), _net(B.get(n, {}).get(k, []))) for k in sorted(set(meds) | set(B.get(n, {})))}
+        pairs = {k: _pair(_net(meds.get(k, [])), _pool(_net(B.get(n, {}).get(k, [])))) for k in sorted(set(meds) | set(B.get(n, {})))}
         loose = L.get(n, [])
         for k, p in pairs.items():
             if k in meds and p['outcome'] == 'unclaimed': _wrong_item(k, p, pairs, loose)

@@ -2,7 +2,8 @@
 THE RUN PAGE OF A PUBLIC REPOSITORY CAN BE READ BY OTHERS: unless show_ids is on, names are left out and national id / pharmacy code are masked."""
 
 LABEL = {'unclaimed': 'Unclaimed dispensing', 'wrong_item': 'Claimed under wrong item name', 'wrong_qty': 'Wrong quantity, value matches',
-         'value_diff': 'Quantity matches, value differs', 'overclaimed': 'Claimed more than dispensed'}
+         'value_diff': 'Quantity matches, value differs', 'overclaimed': 'Claimed more than dispensed',
+         'date_split': 'Totals agree, quantities per date differ'}
 LIMIT = 900_000                                   # GitHub refuses a step summary above 1 MiB
 
 def _n(v):

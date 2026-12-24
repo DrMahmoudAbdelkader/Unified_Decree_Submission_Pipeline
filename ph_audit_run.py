@@ -155,7 +155,7 @@ def load_inputs(db, log=print, ledger=True):
     if len(disp) and ledger:
         a, b = pd.Timestamp(d0).replace(day=1) - pd.Timedelta(days=75), pd.Timestamp(d1) + pd.Timedelta(days=75)    # bills may sit up to 60 days away
         if hasattr(db, 'check_full_query'): db.check_full_query(a.date(), b.date())
-        billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity&cat=eq.drug&removed_at=is.null'
+        billed = db.get_all(f'audit_sf_service_lines?select=line_key,piece_no,patient_id,receipt_id,item_name,service_date,value,line_value,quantity,kind&cat=eq.drug&removed_at=is.null'
                             f'&service_date=gte.{a.date()}&service_date=lte.{b.date()}', keyset=LINE_KEY)
         billed = with_line_qty(db, billed)
     manual = {r['item_name']: (None if r['med_key'] in (None, '-') else r['med_key']) for r in db.get_all('pha_billed_item_map?select=item_name,med_key&source=eq.manual', keyset=None)}
