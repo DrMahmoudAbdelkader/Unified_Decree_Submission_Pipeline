@@ -1,0 +1,75 @@
+name: SF claims sweep (paid + under collection -> ledger, 20 parallel shards)
+on:
+  schedule:
+    - cron: '17 2 * * 5'
+  workflow_dispatch: {}
+concurrency:
+  group: sf-ledger
+  cancel-in-progress: false
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11', cache: pip }
+      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
+      - name: Read the claim lists and printouts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+        run: |
+          python sf_claims_sweep.py --phase list --site new
+          python sf_claims_sweep.py --phase list --site old
+  read:
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11', cache: pip }
+      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
+      - name: Open missing or incomplete receipts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+        run: |
+          python sf_claims_sweep.py --phase read --site new --shard ${{ matrix.shard }} --of 20
+          python sf_claims_sweep.py --phase read --site old --shard ${{ matrix.shard }} --of 20
+  report:
+    needs: read
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11', cache: pip }
+      - run: pip install pandas openpyxl pyxlsb requests beautifulsoup4
+      - name: What is still open
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+        run: python sf_claims_sweep.py --phase report

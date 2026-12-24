@@ -56,6 +56,10 @@ on:
         description: 'Also compare EVERY dashboard tab (A01 A02 A0 PAID P R01) with the ledger and add receipts missing from the loaded data (run once per site, then e.g. weekly)'
         type: boolean
         default: false
+      read_all:
+        description: 'Open every editable receipt on the cards (slower, catches all edits and quantities)'
+        type: boolean
+        default: true
       cards:
         description: 'Dashboard cards to follow (comma separated). Review stages that later get receipts are added automatically.'
         default: 'P,R01,A01,A02'
@@ -74,7 +78,7 @@ on:
         default: '120'
       max_batches:
         description: 'Maximum parallel sessions per site'
-        default: '8'
+        default: '20'
       limit_decrees:
         description: 'Testing only: first N decrees (0 = all)'
         default: '0'
@@ -124,7 +128,8 @@ jobs:
           SNAP: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.snapshot != 'false' }}
           LIMIT: ${{ github.event.inputs.limit_decrees || '0' }}
           PERB: ${{ github.event.inputs.per_batch || '120' }}
-          MAXB: ${{ github.event.inputs.max_batches || '8' }}
+          MAXB: ${{ github.event.inputs.max_batches || '20' }}
+          READALL: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.read_all != 'false' }}
           DRY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true' }}
           PLAN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.plan_only == 'true' }}
           DEEP: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deep == 'true' }}
@@ -135,10 +140,11 @@ jobs:
             old) echo "sites=old" >> "$GITHUB_OUTPUT"; echo "run_new=false" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "sites=new,old" >> "$GITHUB_OUTPUT"; echo "run_new=true" >> "$GITHUB_OUTPUT"; echo "run_old=true" >> "$GITHUB_OUTPUT" ;;
           esac
-          PF="--plan-sessions 4 --cards $CARDS --reread-max $RR --reread-max-returned $RRR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
+          PF="--plan-sessions 10 --max-departed 3000 --cards $CARDS --reread-max $RR --reread-max-returned $RRR --limit-decrees $LIMIT --per-batch $PERB --max-batches $MAXB"
           if [ "$SNAP" != "true" ];     then PF="$PF --no-snapshot"; fi
           WF=""
           if [ "$DRY" = "true" ];       then PF="$PF --dry-run";   WF="$WF --dry-run";   fi
+          if [ "$READALL" = "true" ];   then PF="$PF --read-all"; WF="$WF --read-all"; fi
           if [ "$PLAN" = "true" ];      then PF="$PF --plan-only"; fi
           if [ "$DEEP" = "true" ];      then PF="$PF --deep"; fi
           if [ "$RECONCILE" = "true" ]; then PF="$PF --reconcile"; WF="$WF --reconcile"; fi
@@ -151,7 +157,7 @@ jobs:
     needs: setup
     if: needs.setup.outputs.run_new == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     outputs:
       count:  ${{ steps.p.outputs.new_count }}
       matrix: ${{ steps.p.outputs.new_matrix }}
@@ -193,10 +199,10 @@ jobs:
     needs: [setup, plan_new]
     if: needs.plan_new.outputs.count != '' && needs.plan_new.outputs.count != '0' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false                     # one session failing never stops the others
-      max-parallel: 10
+      max-parallel: 20
       matrix:
         batch: ${{ fromJSON(needs.plan_new.outputs.matrix) }}
     steps:
@@ -216,7 +222,7 @@ jobs:
           SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
           SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
           WFLAGS: ${{ needs.setup.outputs.wflags }}
-        run: python sf_receipt_sync.py --phase work --site new --plan plan_new.json --batch ${{ matrix.batch.idx }} --stagger 20 $WFLAGS --result result_new_${{ matrix.batch.idx }}.json
+        run: python sf_receipt_sync.py --phase work --site new --plan plan_new.json --batch ${{ matrix.batch.idx }} --stagger 60 $WFLAGS --result result_new_${{ matrix.batch.idx }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -258,7 +264,7 @@ jobs:
     needs: [setup, finalize_new]
     if: always() && needs.setup.result == 'success' && needs.setup.outputs.run_old == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     outputs:
       count:  ${{ steps.p.outputs.old_count }}
       matrix: ${{ steps.p.outputs.old_matrix }}
@@ -302,10 +308,10 @@ jobs:
     # !cancelled(): without it GitHub skips this job whenever a NEW-site session failed earlier in the chain
     if: ${{ !cancelled() && needs.plan_old.result == 'success' && needs.plan_old.outputs.count != '' && needs.plan_old.outputs.count != '0' && github.event.inputs.plan_only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 20
       matrix:
         batch: ${{ fromJSON(needs.plan_old.outputs.matrix) }}
     steps:
@@ -326,7 +332,7 @@ jobs:
           SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
           SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
           WFLAGS: ${{ needs.setup.outputs.wflags }}
-        run: python sf_receipt_sync.py --phase work --site old --plan plan_old.json --batch ${{ matrix.batch.idx }} --stagger 20 $WFLAGS --result result_old_${{ matrix.batch.idx }}.json
+        run: python sf_receipt_sync.py --phase work --site old --plan plan_old.json --batch ${{ matrix.batch.idx }} --stagger 60 $WFLAGS --result result_old_${{ matrix.batch.idx }}.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
