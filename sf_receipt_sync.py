@@ -675,7 +675,7 @@ def apply_lines(store, df, read_rids, removed_rids, ctx, cardmap):
     stored = stored_lines(store, list(read_rids) + list(removed_rids))
     state = {k: v for rid in read_rids for k, v in stored.get(rid, {}).items()}
     new = [k for k in info if k not in state]
-    changed = [k for k, v in info.items() if k in state and (v['hash'] != state[k][0] or state[k][2])]
+    changed = [k for k, v in info.items() if k in state and (v['hash'] != state[k][0] or state[k][2] or (not _nz(state[k][5]) and _nz(v['qty']) > 0))]
     gone = [k for k, s in state.items() if k not in info and not s[2]]
     gone_rid = {k: rid for rid in read_rids for k in stored.get(rid, {})}
     gone_whole = [(k, rid) for rid in removed_rids for k, s in stored.get(rid, {}).items() if not s[2]]
@@ -746,7 +746,7 @@ def decide_chunk(ctx, smc, store, reg, chunk, prefetched=None):
         meta = dict(metas[decree])
         for rec in lst:
             rid = rec['receipt_id']
-            action, old = decide(rec, regrows.get(rid), ledger.get(rid), ctx.tol, ctx.final, rid in ctx.recheck)
+            action, old = decide(rec, regrows.get(rid), ledger.get(rid), ctx.tol, ctx.final, ctx.read_all or rid in ctx.recheck)
             if action == 'FINAL': ctx.count['FINAL'] = ctx.count.get('FINAL', 0) + 1; continue          # approved: out of scope, nothing to compare or read
             if ctx.reconcile and action in ('SAME', 'STATUS'):                  # known receipt: does the ledger really hold it?
                 act = [v[3] for v in (ledger.get(rid) or {}).values() if not v[2]]
@@ -888,7 +888,7 @@ def new_ctx(a, run_id=None):
     ctx = Ctx()
     ctx.today = cairo_today(); ctx.run_id = run_id or int(time.time()); ctx.tol = a.tol; ctx.late_days = a.late_days
     ctx.write = not (a.dry_run or a.plan_only); ctx.plan_only = a.plan_only
-    ctx.site = a.site; ctx.reconcile = a.reconcile; ctx.backfill_days = a.backfill_days
+    ctx.read_all = a.read_all; ctx.site = a.site; ctx.reconcile = a.reconcile; ctx.backfill_days = a.backfill_days
     ctx.count, ctx.actions, ctx.errors, ctx.by_month, ctx.new_dates = {}, [], [], {}, []
     ctx.dash, ctx.aud, ctx.card_info, ctx.rstat, ctx.aud_flushed = {}, [], {}, {}, 0
     ctx.n_new = ctx.n_changed = ctx.n_removed = ctx.n_source = ctx.late = 0
@@ -1090,6 +1090,7 @@ def run(a, smc=None, store=None, reg=None):
     t0 = time.time()
     if a.phase == 'finalize': return run_finalize(a, store, reg, t0)
     ctx = new_ctx(a)
+    if a.read_all: a.deep = True      # every decree is listed and every editable receipt on it is opened
     if a.date_from is None: a.date_from = dt.date.fromisoformat(DATE_FROM_DEFAULT[a.site])
     if a.date_to is None: a.date_to = ctx.today + dt.timedelta(days=1)
     if isinstance(a.cards, str): a.cards = [c.strip() for c in a.cards.split(',') if c.strip()]
@@ -1353,6 +1354,7 @@ def parse_args(argv=None):
     ap.add_argument('--dry-run', action='store_true', help='read everything, show the line diff, write nothing')
     ap.add_argument('--plan-only', action='store_true', help='only scan the cards + receipt lists and say what would be read')
     ap.add_argument('--deep', action='store_true', help='check every decree even if its card row is unchanged')
+    ap.add_argument('--read-all', action='store_true', help='open EVERY editable receipt on the cards in this run (edits, removals, quantities)')
     ap.add_argument('--deep-days', type=int, default=7, help='a decree is re-checked at least this often even when unchanged')
     ap.add_argument('--no-discover', dest='discover', action='store_false', help='do not read the dashboard counts; follow exactly --cards')
     ap.add_argument('--reread-days', type=int, default=5, help='an editable receipt (not approved) whose total is unchanged is still re-read after this many days (date / notes edits)')
