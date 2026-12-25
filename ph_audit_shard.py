@@ -120,7 +120,7 @@ def shard(db, rid, index, log=print):
     nmap = C.map_billed_names(names, ctx['keys'], manual)
     if len(disp):
         # item names are matched against ALL medication keys, not only those of this shard's patients
-        d, b, _, _, st = R.prepare(disp, mp, pt, billed, {**{n: k for n, k in nmap.items() if k}, **manual}, set(p['sf']), keep)
+        d, b, _, _, st = R.prepare(disp, mp, pt, billed, {**{n: k for n, k in nmap.items() if k}, **manual}, set(p['sf']), keep, R.load_stays(db, pt, log))
     else: d, b, st = pd.DataFrame(columns=['id', 'nid', 'med_key']), pd.DataFrame(columns=['nid', 'med_key', 'date', 'value', 'qty']), {}
     if len(d): ev, fi = C.audit(d, b, keep['unmapped'], context=ctx); fi = C.enrich_findings(fi, ev, b, keep['cat_by_nid'])
     else: ev, fi = d.assign(unbilled=0.0, review=0.0), pd.DataFrame(columns=C.FIND_COLS)
@@ -173,7 +173,7 @@ def finish(db, rid, log=print):
         t0 = time.time(); disp, mp, pt, _, manual = R.load_inputs(db, log, ledger=False); log(f'  finish: {len(disp)} dispensing lines read in {time.time() - t0:.0f}s')
         keep = {}; sf = R.load_sf_patients(db) | {n for x in parts for n in x['billed_nids']}
         none = pd.DataFrame(columns=['patient_id', 'item_name', 'service_date', 'value'])
-        d, _, _, keys, st = R.prepare(disp, mp, pt, none, manual, sf, keep)
+        d, _, _, keys, st = R.prepare(disp, mp, pt, none, manual, sf, keep, R.load_stays(db, pt, log))
         drugs = {n for x in parts for n in x['billed_nids']}            # prepare() had no claim lines here, so this count is made from the shards' results
         st['sf_patients_without_drug_billing'] = int(d[~d.nid.isin(drugs)].nid.nunique())
         res = {i: (u, v) for x in parts for i, u, v in x['events']}

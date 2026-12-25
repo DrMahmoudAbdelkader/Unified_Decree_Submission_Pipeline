@@ -194,7 +194,20 @@ def code_map(mp, pt):
             if c and c.lower() not in ('nan', 'none') and NID.match(n): code2nid.setdefault(re.sub(r'\.0$', '', c), n)
     return code2nid
 
-def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
+def load_stays(db, pt, log=print):
+    """ICU and BMT admissions of State Fund patients (financial category 4, or not filled) from the admission module."""
+    units = {'العناية المركزة': 'icu', 'زرع النخاع': 'bmt'}
+    try:
+        dep = {r['id']: units[str(r.get('name_ar') or '').strip()] for r in db.get_all('departments?select=id,name_ar', keyset='id') if str(r.get('name_ar') or '').strip() in units}
+        if len(set(dep.values())) < 2: raise RuntimeError('ICU / BMT departments not found in departments - audit stopped, admitted patients would be flagged')
+        rows = db.get_all('patient_admissions?select=id,patient_id,department_id,check_in_date,check_out_date,financial_category_id'
+                          f"&department_id=in.({','.join(str(i) for i in dep)})&or=(check_out_date.is.null,check_out_date.gte.{C.ICU_TRACK_FROM})", keyset='id')
+    except KeyError: log('no admission tables: ICU / BMT holds skipped'); return []
+    nid = {str(i): str(n) for i, n in zip(pt['id'], pt['national_id'])} if len(pt) else {}
+    return [{'nid': nid.get(str(r['patient_id'])), 'unit': dep[r['department_id']], 'start': r.get('check_in_date'), 'end': r.get('check_out_date')}
+            for r in rows if r.get('department_id') in dep and r.get('financial_category_id') in (4, None)]
+
+def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None, stays=()):
     """-> events input, billed input, name map, stats"""
     st = {'dispensing_lines': int(len(disp))}
     code2nid = code_map(mp, pt)
@@ -227,7 +240,8 @@ def prepare(disp, mp, pt, billed, manual, sf_nids=(), keep=None):
         full['value'] = pd.to_numeric(full.total, errors='coerce'); full = full.rename(columns={'disp_date': 'date'})
         full['status'] = np.select([full.scope == 'unidentified', full.med_key.isna(), full.value.isna() | (full.value <= 0), full.scope == 'out_of_scope'], ['unidentified', 'no_key', 'unpriced', 'out_of_scope'], 'audited')
         keep.update(all=full, cat_by_nid=fin, categories=sorted(set(a.cat) - {C.UNIDENT_CAT}), billed_stats=item_stats(billed))
-    d = d[d.scope == 'audited']
+    d = C.mark_holds(d[d.scope == 'audited'], stays)
+    st['held_lines'] = {str(k): int(v) for k, v in d.hold.value_counts().items()}; st['held_value'] = round(float(d[d.hold.notna()].value.sum()), 2)
     return d.reset_index(drop=True), b.reset_index(drop=True), nmap, keys, st
 
 def with_line_qty(db, rows):
@@ -351,7 +365,7 @@ def run(db, trigger='schedule', log=print):
         if billed.empty: raise RuntimeError('no State Fund drug lines read - refusing to flag everything as unbilled (existing findings kept)')
         sf, keep = load_sf_patients(db), {}
         if not sf: log('WARNING: audit_sf_receipts returned no national ids - State Fund patients are recognised only through their billed drug lines')
-        d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual, sf, keep)
+        d, b, nmap, keys, st = prepare(disp, mp, pt, billed, manual, sf, keep, load_stays(db, pt, log))
         if d.empty: raise RuntimeError('no dispensing line belongs to a patient with State Fund receipts - check that the dispensing data carries national ids (existing findings kept)')
         state = None if isinstance(db, Sample) else load_state(db)
         previous = saved_findings(db, log)

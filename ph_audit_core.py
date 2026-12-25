@@ -163,13 +163,32 @@ def _pool(rows):
         out.append({**g[0], 'd': ds[0], 'dates': ds, 'q': lq, 'v': lv, 'noq': False, 'outside': seen < lv - 0.05})
     return out
 
+# ───── ICU / BMT admissions: what was dispensed inside them is billed after discharge, so it is never a pharmacy finding ─────
+ICU_TRACK_FROM = '2026-07-01'       # first discharge date the ICU audit reconciles (TRACK_FROM in icu_state_fund_audit.js)
+HOLD_LABEL = {'icu_admitted': 'still in ICU: billed after discharge', 'bmt_admitted': 'still admitted for BMT: billed after discharge',
+              'icu_stay': 'inside an ICU stay: followed up through the ICU bill'}
+
+def mark_holds(disp, stays):
+    """stays: [{nid, unit: 'icu'|'bmt', start, end (None = still admitted)}] -> disp with a 'hold' column (reason or None)"""
+    by = {}
+    for s in stays or ():
+        unit, start, end = s['unit'], str(s.get('start') or '')[:10], str(s.get('end') or '')[:10]
+        if not start: continue
+        if not end: why = unit + '_admitted'
+        elif unit == 'icu' and end >= ICU_TRACK_FROM: why = 'icu_stay'
+        else: continue                      # discharged BMT, or ICU before the ICU audit starts: audited as usual
+        by.setdefault(s['nid'], []).append((start, end or '9999-12-31', why))
+    days = [str(x)[:10] for x in disp['date']]
+    return disp.assign(hold=pd.Series([next((w for a, b, w in by.get(n, ()) if a <= d <= b), None) for n, d in zip(disp['nid'], days)], index=disp.index, dtype=object))
+
 def _allocate(D, B):
     """place claimed quantity on dispensings: within DATE_TOL days first, then the nearest open one"""
     for r in D: r.update(open=r['q'], cq=0.0, cv=0.0, on=[])
     for b in B: b['left'] = b['q']
     pairs = sorted((_gap(a, b), abs(a['q'] - b['q']), a['d'], i, j) for i, a in enumerate(D) for j, b in enumerate(B))
     for near, pooled in ((True, False), (True, True), (False, False), (False, True)):
-        for gap, _, _, i, j in pairs:
+        # for claims on other days, held dispensings come last: they must not use up claims of auditable ones
+        for gap, _, _, i, j in (pairs if near else sorted(pairs, key=lambda p: bool(D[p[3]].get('hold')))):
             if (gap <= DATE_TOL) is not near or bool(B[j].get('dates')) is not pooled: continue
             a, b = D[i], B[j]; x = min(a['open'], b['left'])
             if x <= EPS: continue
@@ -210,7 +229,7 @@ def _wrong_item(key, p, pairs, loose):
     """unclaimed dispensings explained by a claim of the same value (+/- VALUE_TOL) under another item name, within ITEM_WINDOW days"""
     cand = [b for k, o in pairs.items() if k != key and (not o['D'] or o['bv'] - o['dv'] > VALUE_TOL) for b in o['B'] if b['left'] > EPS]
     cand = [(b, b['left'] * b['v'] / b['q']) for b in cand] + [(b, b['v']) for b in loose]
-    for a in (a for a in p['D'] if a['open'] > EPS):
+    for a in (a for a in p['D'] if a['open'] > EPS and not a.get('hold')):
         short = a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v']
         hits = [(abs((b['d'] - a['d']).days), abs(v - short), i, b, v) for i, (b, v) in enumerate(cand)
                 if not b.get('used') and abs((b['d'] - a['d']).days) <= ITEM_WINDOW and abs(v - short) <= VALUE_TOL and v >= short / 2]
@@ -270,7 +289,8 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
                                       'item': (cols.get('item') or cols.get('unique_name') or [None] * len(df))[i], 'receipt': (cols.get('receipt') or [None] * len(df))[i]}, cols
     D, B, L, who = {}, {}, {}, {}
     for i, n, r, c in rows(disp, 'quantity'):
-        r.update(i=i, ph=c['pharmacy'][i]); D.setdefault(n, {}).setdefault(c['med_key'][i], []).append(r); who[(n, c['med_key'][i])] = i
+        h = c['hold'][i] if 'hold' in c else None
+        r.update(i=i, ph=c['pharmacy'][i], hold=h if isinstance(h, str) else None); D.setdefault(n, {}).setdefault(c['med_key'][i], []).append(r); who[(n, c['med_key'][i])] = i
     if not D: return disp.assign(unbilled=unb, review=rev), pd.DataFrame(columns=FIND_COLS)
     ctx = context or {}
     d0, d1 = pd.to_datetime(ctx.get('d0') or pd.to_datetime(disp.date).min()), pd.to_datetime(ctx.get('d1') or pd.to_datetime(disp.date).max())
@@ -294,9 +314,18 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
             if k in meds and p['outcome'] == 'unclaimed': _wrong_item(k, p, pairs, loose)
         for k, p in pairs.items():
             if k not in meds or not p['D'] or p['outcome'] == 'matched': continue
+            if all(a.get('hold') for a in p['D']): continue
+            held = [a for a in p['D'] if a.get('hold') and a['open'] > EPS]
+            qg, vg = p['qg'], p['vg']
+            if held:
+                if p['outcome'] == 'unclaimed' and not any(a['open'] > EPS and not a.get('hold') for a in p['D']): continue
+                hv = sum(a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v'] for a in held)
+                qg -= sum(a['open'] for a in held); vg -= hv
+                for a in held: a['doubts'] = [HOLD_LABEL[a['hold']]]
+                p['notes'].append(f'{hv:,.2f} EGP dispensed inside ICU / BMT admission is not counted')
             conf_q = conf_v = doubt_v = 0.0
             if p['outcome'] == 'unclaimed':
-                gone = [a for a in p['D'] if a['open'] > EPS]
+                gone = [a for a in p['D'] if a['open'] > EPS and not a.get('hold')]
                 for a in gone:
                     if a.get('wrong'): continue
                     short = a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v']
@@ -308,7 +337,7 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
             found.append({'nid': n, 'med_key': k, 'patient_name': disp.patient_name.iat[meta], 'patient_code': disp.patient_code.iat[meta],
                           'pharmacies': ', '.join(sorted({a['ph'].strip() for a in p['D'] if isinstance(a['ph'], str) and a['ph'].strip()})),
                           'first_date': _d(p['D'][0]['d']), 'last_date': _d(p['D'][-1]['d']), 'dispensed_value': round(p['dv'], 2), 'billed_value': round(p['bv'], 2),
-                          'dispensed_qty': round(p['dq'], 3), 'billed_qty': round(p['bq'], 3), 'qty_gap': round(p['qg'], 3), 'value_gap': round(p['vg'], 2), 'outcome': p['outcome'],
+                          'dispensed_qty': round(p['dq'], 3), 'billed_qty': round(p['bq'], 3), 'qty_gap': round(qg, 3), 'value_gap': round(vg, 2), 'outcome': p['outcome'],
                           'confirmed_qty': round(conf_q, 3), 'unbilled_value': round(conf_v, 2), 'review_value': round(doubt_v, 2),
                           'unbilled_events': sum(1 for a in p['D'] if a.get('confirmed')), 'detail': _detail(p)})
     fi = pd.DataFrame(found, columns=FIND_COLS).sort_values(['unbilled_value', 'review_value', 'nid', 'med_key'], ascending=[False, False, True, True]).reset_index(drop=True)
