@@ -41,6 +41,7 @@ def plan_facts(db, log=print):
         f = None
     if f is not None:
         pairs = pd.DataFrame(f['pairs'], columns=['national_id', 'patient_code', 'n']); sf = {re.sub(r'\D', '', str(x)) for x in f['sf']} - {''}
+        sf |= R.load_sf_patients(db, log=log)         # the SQL function only knows the registry + billed drug lines: add the ledger patients and the hand-listed ids (the shards audit exactly this set)
         return dict(pairs=pairs, names=list(f['names']), d0=f['d0'], d1=f['d1'], lines=int(f['lines']), sf=sf, mode='aggregate')
     log('pha_plan_facts is not installed - reading every dispensing line instead (slow). Run supabase/pha_plan_facts.sql once.')
     disp = pd.DataFrame(db.get_all('pha_dispensings?select=id,patient_code,national_id,unique_name,disp_date', keyset='id'), columns=['id', 'patient_code', 'national_id', 'unique_name', 'disp_date'])

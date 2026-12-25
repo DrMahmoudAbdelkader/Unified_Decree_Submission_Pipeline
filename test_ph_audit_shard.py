@@ -91,6 +91,12 @@ class Plan(unittest.TestCase):
     def test_plan_does_not_read_a_single_dispensing_line_when_the_aggregate_exists(self):
         db = seeded(world(), reads=[]); rid, n = S.plan(db, 4, log=lambda *a: None)
         self.assertEqual(n, 4); self.assertNotIn('pha_dispensings', db.reads)          # THE point: 775 pages of lines are never downloaded by the plan
+    def test_plan_audits_patients_known_only_from_the_ledger_or_the_hand_list(self):
+        # the SQL aggregate (registry + billed drug lines) does not know them; the plan must still hand them to the shards
+        db = seeded(world(), reads=[]); extra = '29008080808088'
+        db.t['pha_scope_ids'] = [{'national_id': extra}]
+        f = S.plan_facts(db, log=lambda *a: None)
+        self.assertEqual(f['mode'], 'aggregate'); self.assertIn(extra, f['sf'])
     def test_without_the_sql_function_the_plan_still_works_and_is_identical(self):
         a = seeded(world()); S.plan(a, 4, log=lambda *x: None)
         b = seeded(copy.deepcopy(world()), sql_function=False, reads=[]); S.plan(b, 4, log=lambda *x: None)
