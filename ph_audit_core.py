@@ -7,6 +7,7 @@ Outcomes: matched / value_diff / wrong_qty (quantity differs, value agrees) / un
 Which dispensing is unclaimed: claimed quantity is placed first on dispensings within +/- 2 days, what is left on the nearest open dispensing;
 whatever stays open is the unclaimed quantity, on its own dispensing date (so the sum always equals dispensed - claimed).
 A CONFIRMED unclaimed entry has no doubt attached to it; every doubtful one is kept apart with its reason."""
+import functools
 import re
 import numpy as np
 import pandas as pd
@@ -17,26 +18,111 @@ STOP = set('MG ML MCG G GM IU L TABLET TABLETS TAB TABS CAPSULE CAPSULES CAP CAP
 def tokens(text):
     return [t for t in re.findall(r'[A-Z]+', str(text).upper().replace('+', ' ')) if t not in STOP and len(t) > 1]
 
+# ───── one medicine, one key ─────
+# Both sides (pharmacy unified names and claimed item names) pass through these rules, in this order. They cover spellings, brands
+# and Arabic names found in the real claims. When a rule applies, its result is final: a name is never matched to another drug instead.
+_AR = str.maketrans('أإآىة', 'ااايه')
+_PERT = r'pert[a-z]*zumab|pertzumab|perjeta|برتازماب|برتوزوماب|بيرتوزوماب'
+_TRAS = r'trast|herceptin|تراست|ترستوز|تراسز'
+ALIASES = [(re.compile(p), k) for p, k in (
+    (rf'^(?=.*(?:{_PERT}))(?=.*(?:{_TRAS}))|phesgo|فيسجو', 'PERTUZUMAB TRASTUZUMAB'),
+    (r'deruxtecan|enhertu|ديروكستيكان|انهيرتو', 'TRASTUZUMAB DERUXTECAN'),
+    (r'emtansine|kadcyla|\bado\b.*trast|ادو ?- ?تراست|كادسيلا', 'ADO TRASTUZUMAB EMTANSINE'),
+    (r'trastuzumab|herceptin|تراستوزوماب|تراستزيوماب|ترستوزماب', 'TRASTUZUMAB'),
+    (r'goser[eo]lin|zoladex|جاسرولين|جوسرلين|جوزيريلين', 'GOSERELIN'),
+    (r'pembrolizumab|keytruda|بيمبروليزوماب', 'PEMBROLIZUMAB'),
+    (r'panitumumab|vectib[ie]x|بانيتوموماب', 'PANITUMUMAB'),
+    (r'ce[f]?tu[x]imab|erbitux', 'CETUXIMAB'),
+    (r'nivolumab|opdivo|نيفولوماب', 'NIVOLUMAB'),
+    (r'fulvestrant|faslodex|fa?lvestrant|فالفسترانت|فولفيسترانت', 'FULVESTRANT'),
+    (r'anastr[ao]zole?\b|اناسترازول', 'ANASTROZOL'),
+    (r'letrozole|ليترزول|ليتروزول', 'LETROZOLE'),
+    (r'tamoxifen|تاموكسيفين', 'TAMOXIFEN'),
+    (r'exemest?ane|exemstane|اكساميستان|اكسيميستان', 'EXEMESTANE'),
+    (r'abiraterone|ابيراتيرون', 'ABIRATERONE'),
+    (r'palbociclib|بالبوسيكليب|بابلوسيكليب', 'PALBOCICLIB'),
+    (r'lapatinib|لابيتنيب|لاباتينيب', 'LAPATINIB'),
+    (r'lorl?atinib|loratinib', 'LORLATINIB'),
+    (r'nilotinib|نيلوتينب|نيلوتينيب', 'NILOTINIB'),
+    (r'dasatinib|دازاتينيب', 'DASATINIB'),
+    (r'imatinib|ايماتنيب|ايماتينيب', 'IMATINIB'),
+    (r'everolimus|ايفيروليم', 'EVEROLIMUS'),
+    (r'lenalidomide|ليناليدوميد', 'LENALIDOMIDE'),
+    (r'bortezomib|velcade|بورتيزوميب', 'BORTEZOMIB'),
+    (r'rituximab|ريتوكسيماب', 'RITUXIMAB'),
+    (r'carboplatin\b|كاربوبلاتين', 'CARBOPLATIN'),
+    (r'paclitaxel|باكليتاكسل', 'PACLITAXEL'),
+    (r'docetaxel|دوسيتاكسل', 'DOCETAXEL'),
+    (r'vinorelbine|فينوريلبين', 'VINORELBINE'),
+    (r'doxorubicin|دوكسريبوسين|دوكسوروبيسين', 'DOXORUBICIN'),
+    (r'cyclophosphamide|سيكلوفوسفاميد', 'CYCLOPHOSPHAMIDE'),
+    (r'gemcitabine|جيميسيتابين', 'GEMCITABINE'),
+    (r'capecitabine|كابيسيتابين', 'CAPECITABINE'),
+    (r'azacitidine|ازاسيتيدين', 'AZACITIDINE'),
+    (r'dacarbazine|داكاربازين', 'DACARBAZINE'),
+    (r'\bmesna\b|ميسنا', 'MESNA'),
+    (r'fl?urouracil|fluorouracil', 'FLUOROURACIL'),
+    (r'leucov[eo]rin|folinate|folinic', 'LEUCOVORIN CALCIUM'),
+    (r'filgrastim|فليجراستيم|فيلجراستيم', 'FILGRASTIM'),
+    (r'heparin calcium', 'HEPARIN CALCIUM'),
+    (r'calcium acetate', 'CALCIUM ACETATE'),
+    (r'calcium chloride', 'CALCIUM CHLORIDE'),
+    (r'enoxaparine?\b|clexane?\b|انوكسابارين', 'ENOXAPARIN'),
+    (r'avibactam|zavicefta', 'ZAVICEFTA'),
+    (r'tazobactam|tazocin', 'TAZOCIN'),
+    (r'ti?y?gec?[iy]cline|tygacil|tygacycline', 'TIGECYCLINE'),
+    (r'colistin|colomycin|كوليستين', 'COLOMYCIN'),
+    (r'levofloxacine?\b', 'LEVOFLOXACIN'),
+    (r'ac[iy]clovir', 'ACYCLOVIR'),
+    (r'ondan[es]*[et]*rone?\b|ondase?t[e]?rone?\b|ondasetron|اوندانسيترون', 'ONDANSETRON'),
+    (r'granisetron|جرانيستيرون', 'GRANISETRON'),
+    (r'dexamethasone(?!.*(?:eye|drop))|ديكساميثازون', 'DEXAMETHASONE'),
+    (r'chlorph?en[io]ramine|chlorophenramine|كلورفينيرامين', 'CHLORPHENIRAMINE'),
+    (r'ipratropium|ibratrobuim', 'IPRATROPIUM'),
+    (r'noradrenaline|noradrinale', 'NORADRENALINE'),
+    (r'alpha-? ?calcidol|alfacalcidi?ol', 'ALFACALCIDOL'),
+    (r'hydr?oxy ?urea|hydoxy urea', 'HYDROXYUREA'),
+    (r'pantoprazole|(?:es)?omeprazole|rabeprazole|^ppi\b|بانتوبرازول', 'PPI'),
+    (r'isoflu?r[ou]rane|isoflorurane', 'ISOFLURANE'),
+    (r'sodium bicarb', 'SODIUM BICARBONATE'),
+    (r'^normal saline(?!.*glucose)|^ملح ?[0-9]', 'SODIUM CHLORIDE'),
+    (r'^محلول جلوكوز(?!.*(?:ملح|صوديوم))', 'GLUCOSE'),
+)]
+GENERIC_KEYS = {'ACETATE', 'ACID', 'CHLORIDE', 'SODIUM', 'OXIDE', 'RETARD', 'HEAVY', 'PUMP', 'BABY'}      # too vague to match as part of a longer name
+
+@functools.lru_cache(maxsize=None)          # a few thousand distinct names, asked for hundreds of thousands of times
+def canon(text):
+    """the fixed key of a name covered by the rules above, else None"""
+    t = ' '.join(str(text).lower().translate(_AR).split())
+    return next((k for rx, k in ALIASES if rx.search(t)), None)
+
 def med_key(unique_name):
     """'SULFMETHOXAZOLE+TRIMETHOPRIME TABLETS' -> 'SULFMETHOXAZOLE TRIMETHOPRIME' ; 'SODIUM CHLORIDE 0.9% 100 ml' -> 'SODIUM CHLORIDE' ; '' -> None"""
     if not isinstance(unique_name, str): return None            # a missing Unique Name (NaN / None) must never become the key 'NAN' / 'NONE'
+    fixed = canon(unique_name)
+    if fixed: return fixed
     t = tokens(unique_name)[:3]
     return ' '.join(t) if t else None
 
 def map_billed_names(names, keys, manual=None):
     """billed item name -> medication key. A key matches when ALL its words occur as whole words of the billed name; the key with the most words wins
     (GLUCOSE SODIUM beats GLUCOSE). Nothing is guessed from similar spelling: misspelt / brand names stay unmapped and are listed for a person to map once."""
-    manual = manual or {}; kt = [(k, set(k.split())) for k in sorted(set(k for k in keys if k), key=lambda k: -len(k.split()))]
+    manual = {n: (med_key(v) or v) if isinstance(v, str) else v for n, v in (manual or {}).items()}      # a saved mapping to an old spelling follows the key
+    keys = set(k for k in keys if k); kt = [(k, set(k.split())) for k in sorted(keys, key=lambda k: -len(k.split()))]
     norm = lambda s: ' '.join(str(s).lower().split())
     loose = {norm(k): v for k, v in manual.items()}             # the same item typed with other capitals / spacing keeps its mapping
     out = {}
     for n in names:
         if n in manual: out[n] = manual[n]; continue
         if norm(n) in loose: out[n] = loose[norm(n)]; continue
-        w = set(tokens(n)); hit = next((k for k, ks in kt if ks <= w), None); out[n] = hit
+        w = set(tokens(n)); fixed = canon(n)
+        if fixed: out[n] = fixed if fixed in keys else None; continue
+        out[n] = next((k for k, ks in kt if ks <= w and (k not in GENERIC_KEYS or ks == w)), None)
     return out
 
-DATE_TOL, VALUE_TOL, ITEM_WINDOW, DUE_DAYS, PRICE_RATIO, EPS = 2, 100.0, 14, 14, 1.5, 0.005
+DATE_TOL, VALUE_TOL, ITEM_WINDOW, DUE_DAYS, PRICE_RATIO, EPS = 2, 100.0, 14, 60, 1.5, 0.005
+NO_CLAIM_DAYS = 30                                              # no drug at all claimed this close to the dispensing: the bill may not be in the ledger
+BUNDLED = {'SEVOFLURANE', 'ISOFLURANE', 'DESFLURANE'}           # anaesthetic gases: almost never claimed as a drug line (usually inside the operation fee)
 OUTCOMES = ('unclaimed', 'wrong_item', 'wrong_qty', 'value_diff', 'overclaimed', 'date_split')
 
 def _num(v):
@@ -133,8 +219,10 @@ def _wrong_item(key, p, pairs, loose):
             for o in pairs.values():
                 if any(b is x for x in o['B']): o['notes'].append(f'claim of {b["d"]:%Y-%m-%d} explains unclaimed {key}')
 
-def _doubts(a, p, key, loose, billed_keys, due):
+def _doubts(a, p, key, loose, billed_keys, due, claimed_days):
     why = []
+    if key in BUNDLED: why.append('anaesthetic gas: usually inside the operation fee, not claimed as a drug')
+    if not any(abs((d - a['d']).days) <= NO_CLAIM_DAYS for d in claimed_days): why.append(f'no drug at all is claimed for this patient within {NO_CLAIM_DAYS} days: bill not submitted, not yet extracted, or another payer')
     if a['q'] <= EPS: why.append('dispensed quantity missing')
     if a.get('amb'): why.append('a claim line lists this date but does not cover every date it lists: which one was missed is unknown')
     if due is not None and a['d'] > due: why.append('dispensed recently, claim may not be due yet')
@@ -201,6 +289,7 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
     for n, meds in D.items():
         pairs = {k: _pair(_net(meds.get(k, [])), _pool(_net(B.get(n, {}).get(k, [])))) for k in sorted(set(meds) | set(B.get(n, {})))}
         loose = L.get(n, [])
+        claimed_days = sorted({r['d'] for rs in B.get(n, {}).values() for r in rs} | {r['d'] for r in loose})
         for k, p in pairs.items():
             if k in meds and p['outcome'] == 'unclaimed': _wrong_item(k, p, pairs, loose)
         for k, p in pairs.items():
@@ -211,7 +300,7 @@ def audit(disp, billed, unmapped=None, today=None, context=None):
                 for a in gone:
                     if a.get('wrong'): continue
                     short = a['open'] * a['v'] / a['q'] if a['q'] > EPS else a['v']
-                    a['doubts'] = _doubts(a, p, k, loose, billed_keys, due); a['confirmed'] = not a['doubts']
+                    a['doubts'] = _doubts(a, p, k, loose, billed_keys, due, claimed_days); a['confirmed'] = not a['doubts']
                     if a['confirmed']: conf_q += a['open']; conf_v += short; unb[a['i']] = round(short, 2)
                     else: doubt_v += short; rev[a['i']] = round(short, 2)
                 if gone and all(a.get('wrong') for a in gone): p['outcome'] = 'wrong_item'

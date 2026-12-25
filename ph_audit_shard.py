@@ -174,6 +174,8 @@ def finish(db, rid, log=print):
         keep = {}; sf = R.load_sf_patients(db) | {n for x in parts for n in x['billed_nids']}
         none = pd.DataFrame(columns=['patient_id', 'item_name', 'service_date', 'value'])
         d, _, _, keys, st = R.prepare(disp, mp, pt, none, manual, sf, keep)
+        drugs = {n for x in parts for n in x['billed_nids']}            # prepare() had no claim lines here, so this count is made from the shards' results
+        st['sf_patients_without_drug_billing'] = int(d[~d.nid.isin(drugs)].nid.nunique())
         res = {i: (u, v) for x in parts for i, u, v in x['events']}
         ev = d.assign(unbilled=[res.get(int(i), (0.0, 0.0))[0] for i in d.id], review=[res.get(int(i), (0.0, 0.0))[1] for i in d.id])
         b = pd.DataFrame([r for x in parts for r in x['billed']], columns=['nid', 'med_key', 'value', 'lines'])
