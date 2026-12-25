@@ -16,6 +16,28 @@ class Keys(unittest.TestCase):
         m = C.map_billed_names(['Glucose 5% 500ml', 'CARBOPLATINUM X'], ['CARBOPLATIN', 'GLUCOSE'])
         self.assertEqual(m, {'Glucose 5% 500ml': 'GLUCOSE', 'CARBOPLATINUM X': None})
 
+    def test_spellings_and_arabic_names_reach_one_key(self):
+        keys = ['PERTUZUMAB TRASTUZUMAB', 'TRASTUZUMAB', 'ADO TRASTUZUMAB EMTANSINE', 'GOSERELIN', 'ACETATE', 'ANASTROZOL', 'PPI', 'SODIUM CHLORIDE']
+        want = {'Trastuzumab 600- Pertzumab': 'PERTUZUMAB TRASTUZUMAB', 'ترستوزماب 600- برتازماب420': 'PERTUZUMAB TRASTUZUMAB', 'Ado - Trastuzumab': 'ADO TRASTUZUMAB EMTANSINE',
+                'أدو - تراستوزوماب': 'ADO TRASTUZUMAB EMTANSINE', 'تراستزيوماب 440 مجم': 'TRASTUZUMAB', 'Goserolin Acetate 10.8 mg': 'GOSERELIN', 'جاسرولين اسيتات': 'GOSERELIN',
+                'Anastrozole 1 mg': 'ANASTROZOL', 'Pantoprazole 40 mg': 'PPI', 'NORMAL SALINE 0.9% 50ml': 'SODIUM CHLORIDE', 'ملح 3% 500مل': 'SODIUM CHLORIDE', 'بيرتوزوماب/تراستوزوماب 1200مجم': 'PERTUZUMAB TRASTUZUMAB'}
+        self.assertEqual(C.map_billed_names(list(want), keys), want)
+        self.assertEqual(C.med_key('GOSERELIN ACETATE 10.8MG'), 'GOSERELIN')
+    def test_a_combination_is_never_matched_to_one_of_its_drugs(self):
+        self.assertEqual(C.map_billed_names(['Trastuzumab 600- Pertzumab'], ['TRASTUZUMAB']), {'Trastuzumab 600- Pertzumab': None})
+    def test_a_vague_key_does_not_catch_longer_names(self):
+        self.assertEqual(C.map_billed_names(['Medroxyprogesterone Acetate'], ['ACETATE']), {'Medroxyprogesterone Acetate': None})
+    def test_a_saved_mapping_to_an_old_spelling_follows_the_key(self):
+        self.assertEqual(C.map_billed_names(['x'], ['GOSERELIN'], {'x': 'GOSERELIN ACETATE'}), {'x': 'GOSERELIN'})
+
+class Doubtful(unittest.TestCase):
+    def test_anaesthetic_gas_goes_to_review(self):
+        f = run([('SEVOFLURANE', '2026-05-01', 10, 500)], [('SEVOFLURANE', '2026-05-01', 1, 50)])[1]['SEVOFLURANE']
+        self.assertEqual(f['unbilled_value'], 0.0); self.assertGreater(f['review_value'], 0)
+    def test_no_claim_of_any_drug_nearby_goes_to_review(self):
+        f = run([('X', '2026-03-01', 10, 500)], [('X', '2026-05-01', 0.001, 0.1)])[1]['X']
+        self.assertEqual((f['unbilled_value'], f['review_value']), (0.0, 500.0))
+
 class Audit(unittest.TestCase):
     def test_quantity_and_value_match_within_100(self):
         self.assertEqual(run([('X', '2026-05-01', 10, 1000)], [('X', '2026-05-03', 10, 1100)])[1], {})
@@ -32,7 +54,7 @@ class Audit(unittest.TestCase):
         self.assertEqual(run([('X', '2026-05-01', 10, 500)], [('X', '2026-05-25', 10, 500)])[1], {})
     def test_nothing_claimed_is_unclaimed_even_when_cheap(self):
         f = run([('X', '2026-05-01', 2, 60)], [], today='2026-12-01')[1]['X']; self.assertEqual(f['outcome'], 'unclaimed')
-        self.assertEqual(f['detail']['disp'][0]['doubts'], ['no claimed item is mapped to this medication'])
+        self.assertEqual(f['detail']['disp'][0]['doubts'], ['no drug at all is claimed for this patient within 30 days: bill not submitted, not yet extracted, or another payer', 'no claimed item is mapped to this medication'])
     def test_claimed_under_another_item(self):
         f = run([('X', '2026-05-01', 10, 1000), ('Y', '2026-05-01', 5, 300)], [('Y', '2026-05-01', 5, 300), ('W', '2026-05-02', 3, 950), ('X', '2026-03-01', 1, 1)])[1]
         self.assertEqual((f['X']['outcome'], f['X']['unbilled_value']), ('wrong_item', 0.0)); self.assertEqual(f['X']['detail']['disp'][0]['wrong_item']['item'], 'W')

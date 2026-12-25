@@ -50,7 +50,7 @@ class Run(unittest.TestCase):
     def test_end_to_end_findings_mapping_and_review_marks_survive(self):
         disp = [D(1, '10', N1, 'CARBOPLATIN 150MG', '2026-05-01', 500), D(2, '10', N1, 'CARBOPLATIN 150MG', '2026-06-01', 500), D(3, '11', '0', 'TRAMADOL 50MG', '2026-05-01', 90),
                 D(4, '12', '0', 'PACLITAXEL', '2026-05-01', 300)]
-        billed = [L('a', N1, 'Carboplatin 450mg vial', '2026-05-03', 500), L('b', N1, 'Zofran', '2026-07-30', 10)]
+        billed = [L('a', N1, 'Carboplatin 450mg vial', '2026-05-03', 500), L('b', N1, 'Zofran', '2026-08-10', 10)]
         db = Fake(disp, billed, mp=[{'patient_code': '11', 'patient_id': 7, 'national_id_raw': ''}], pt=[{'id': 7, 'national_id': N2}], runs=[{'id': 1, 'status': 'requested'}])
         st = R.run(db); f = db.t['pha_findings']
         self.assertEqual([(x['national_id'], x['med_key'], x['unbilled_value']) for x in f], [(N1, 'CARBOPLATIN', 500.0)])        # June is unbilled; N2 has no SF billing so is out of scope
@@ -75,7 +75,7 @@ class Run(unittest.TestCase):
         receipts = [{'patient_id': N1, 'removed_at': None}, {'patient_id': N2, 'removed_at': None}, {'patient_id': N2 + '', 'removed_at': None}, {'patient_id': None}]
         db = Fake(disp, billed, pt=pt, receipts=receipts, runs=[{'id': 1, 'status': 'requested'}])
         st = R.run(db); f = {x['national_id']: x for x in db.t['pha_findings']}
-        self.assertEqual(sorted(f), [N1, N2]); self.assertEqual(f[N2]['unbilled_value'], 500.0); self.assertEqual((f[N1]['outcome'], f[N1]['value_gap'], f[N1]['unbilled_value']), ('value_diff', 400.0, 0.0))
+        self.assertEqual(sorted(f), [N1, N2]); self.assertEqual((f[N2]['unbilled_value'], f[N2]['review_value']), (0.0, 500.0)); self.assertEqual((f[N1]['outcome'], f[N1]['value_gap'], f[N1]['unbilled_value']), ('value_diff', 400.0, 0.0))
         self.assertEqual((f[N2]['billed_lines'], f[N2]['dispensed_lines']), (0, 1)); self.assertEqual(f[N1]['last_billed_date'], '2026-05-03')
         self.assertEqual(st['out_of_scope_patients'], 2); self.assertEqual(st['dispensed_non_sf_value'], 800.0); self.assertEqual(st['sf_patients_without_drug_billing'], 1); self.assertEqual(st['sf_patients_known'], 2)
         cov = {(c['category'], c['status']): c for c in db.t['pha_coverage']}
@@ -83,10 +83,10 @@ class Run(unittest.TestCase):
         self.assertIn(('غير معرّف الهوية', 'unidentified'), cov); self.assertEqual(cov[('علاج على نفقة الدولة', 'audited')]['patients'], 2)
         self.assertEqual(db.t['pha_category_scope'], [])                                                                                        # nothing is written to the old switches table
         pats = {x['national_id']: x for x in db.t['pha_patients'] if x['national_id']}
-        self.assertEqual((pats[N2]['scope'], pats[N2]['unbilled_value'], pats[N2]['findings']), ('audited', 500.0, 1)); self.assertEqual((pats[N3]['scope'], pats[N4]['scope']), ('out_of_scope', 'out_of_scope'))
+        self.assertEqual((pats[N2]['scope'], pats[N2]['review_value'], pats[N2]['findings']), ('audited', 500.0, 1)); self.assertEqual((pats[N3]['scope'], pats[N4]['scope']), ('out_of_scope', 'out_of_scope'))
         self.assertEqual(pats[N1]['billed_value'], 100.0)
         self.assertEqual(db.t['pha_item_summary'][0]['med_key'], 'CARBOPLATIN'); self.assertEqual(db.t['pha_item_summary'][0]['findings'], 2)
-        mo = [m for m in db.t['pha_month_summary'] if m['status'] == 'audited']; self.assertEqual(sum(m['unbilled'] for m in mo), 500.0); self.assertEqual(mo[0]['month'], '2026-05-01')
+        mo = [m for m in db.t['pha_month_summary'] if m['status'] == 'audited']; self.assertEqual(sum(m['review'] for m in mo), 500.0); self.assertEqual(mo[0]['month'], '2026-05-01')
         # a receipt for N3 appears later (next sync): the next run tests the patient - no switch to flip
         db.t['audit_sf_receipts'].append({'patient_id': N3, 'removed_at': None}); db.t['pha_runs'].append({'id': 2, 'status': 'requested'}); R.run(db)
         self.assertIn(N3, {x['national_id'] for x in db.t['pha_findings']}); self.assertNotIn(N4, {x['national_id'] for x in db.t['pha_findings']})
