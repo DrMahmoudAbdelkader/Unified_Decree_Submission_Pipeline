@@ -1,0 +1,120 @@
+"""Refused bills monitor split over parallel SMC sessions (same plan -> shards -> finish design as ph_audit_shard.py).
+READ-ONLY on the SMC site. Discovery and monitoring are ONE pass: each decree's receipt list is read once.
+   python rbrm_shard.py plan   --sessions 20 [--limit 3]     -> rbrm_plan.json + the job matrix
+   python rbrm_shard.py shard  --site old --shard 1 [--dry-run]
+   python rbrm_shard.py finish
+The plan holds decree numbers only (no patient data)."""
+import argparse, datetime as dt, glob, json, os, random, sys, time
+import rbrm_monitor as M
+import sf_receipt_sync as S
+import supabase_client as db
+
+SITES, PLAN, RESULTS = ("new", "old"), "rbrm_plan.json", "results"
+
+def dashboard(smc):
+    rows, total = smc.card_rows("R01", dt.date(2000, 1, 1), S.cairo_today())
+    if len(rows) < total: raise RuntimeError(f"dashboard says {total} bills but only {len(rows)} rows were read")
+    return {r["decree"]: r for r in rows}
+
+def assign(tracked, listed):
+    """-> {site: {decree: weight}}. Every decree goes to exactly ONE site, so two sessions never write the same bill.
+    tracked: bills in the database. listed: {site: set of decrees on that site's R01 card}."""
+    out, account, weight = {s: {} for s in SITES}, {}, {}
+    for b in tracked:
+        d = b["decree_number"]
+        if b["state"] == "APPROVED": continue
+        weight[d] = weight.get(d, 1) + 1
+        if (b.get("site") or {}).get("account"): account[d] = b["site"]["account"]
+    either = []
+    for d in sorted(set(weight) | listed["new"] | listed["old"]):
+        on = [s for s in SITES if d in listed[s]]
+        if d in account: out[account[d]][d] = weight[d]
+        elif len(on) == 2: either.append(d)                       # both sites list it: balances the two
+        else: out[on[0] if on else "new"][d] = weight.get(d, 1)
+    for d in either:
+        out[min(SITES, key=lambda s: sum(out[s].values()))][d] = weight.get(d, 1)
+    return out
+
+def split(weights, n):
+    """Heaviest decree first onto the lightest session."""
+    bins, load = [[] for _ in range(n)], [0] * n
+    for d in sorted(weights, key=lambda d: (-weights[d], d)):
+        i = load.index(min(load)); bins[i].append(d); load[i] += weights[d]
+    return [b for b in bins if b]
+
+def plan(a):
+    listed, errors = {}, []
+    for site in SITES:
+        try: listed[site] = set(dashboard(M.login(site)))
+        except (Exception, SystemExit) as e:
+            listed[site] = set(); errors.append(f"{site}: dashboard not read, new refused bills were not looked for there ({str(e)[:150]})")
+    if len(errors) == 2: raise SystemExit("\n".join(errors))
+    per = max(1, min(a.sessions, 20) // 2)
+    shards = {}
+    for site, weights in assign(M.every("rbrm_bills", "receipt_id"), listed).items():
+        parts = split(weights, per)
+        shards[site] = [p[:a.limit] if a.limit else p for p in parts]
+        print(f"{site}: {len(weights)} decrees over {len(parts)} session(s): {[len(p) for p in shards[site]]}")
+    for e in errors: print("::warning::" + e)
+    matrix = [{"site": s, "shard": i + 1} for s in SITES for i in range(len(shards[s]))]
+    json.dump({"shards": shards, "errors": errors}, open(PLAN, "w"))
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write(f"count={len(matrix)}\nmatrix={json.dumps(matrix)}\n")
+
+def shard(a):
+    decrees = json.load(open(PLAN))["shards"][a.site][a.shard - 1]
+    cat, bills = M.catalogue(), M.every("rbrm_bills", "receipt_id")
+    known, groups = {b["receipt_id"] for b in bills}, {}
+    for b in bills:
+        if b["state"] != "APPROVED": groups.setdefault(b["decree_number"], []).append(b)
+    time.sleep(random.uniform(0, a.stagger))                      # the sessions do not all log in in the same second
+    smc = M.login(a.site)
+    n = {"decrees": 0, "read": 0, "missing": 0, "undecided": 0, "new": 0, "failed": 0}
+    patients = None
+    for decree in decrees:
+        try:
+            found = M.receipts(smc, decree)
+            if found is None: n["failed"] += 1; continue
+            refused = {r: v for r, v in found.items() if r not in known and v[0].upper().startswith("R")}
+            todo = list(groups.get(decree, []))
+            if refused:
+                if patients is None: patients = dashboard(smc)
+                p = patients.get(decree)
+                if p:
+                    stubs = [{"receipt_id": r, "decree_number": decree, "national_id": p["patient_id"], "lines_count": 0, "value_2023": 0, "value_2017": 0, "reduction": 0,
+                              "site": {**row, "notes": notes, "patient_name": p["patient_name"], "account": a.site}} for r, (_, notes, row) in refused.items()]
+                    saved = [{**s, "state": "OUTSTANDING"} for s in stubs] if a.dry_run else db.insert_many("rbrm_bills", stubs)
+                    n["new"] += len(saved); todo += saved
+            M.check_decree(smc, found, todo, cat, a.site, a.dry_run, n)
+            n["decrees"] += 1
+        except S.FetchFailed: raise
+        except Exception as e:
+            n["failed"] += 1; print(f"::warning::decree {decree}: {type(e).__name__}: {str(e)[:150]}", flush=True)
+        if (n["decrees"] + n["failed"]) % 25 == 0: print(f"  {n['decrees'] + n['failed']}/{len(decrees)}", flush=True)
+    os.makedirs(RESULTS, exist_ok=True)
+    json.dump(n, open(f"{RESULTS}/result_{a.site}_{a.shard}.json", "w"))
+    print(n)
+
+def finish(a):
+    p = json.load(open(PLAN))
+    wanted = sum(len(v) for v in p["shards"].values())
+    files = glob.glob(f"{RESULTS}/**/result_*.json", recursive=True)
+    total = {}
+    for f in files:
+        for k, v in json.load(open(f)).items(): total[k] = total.get(k, 0) + v
+    text = f"Refused bills: {len(files)}/{wanted} sessions finished | {total}"
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write(text + "\n" + "".join(f"- {e}\n" for e in p["errors"]))
+    if len(files) < wanted or total.get("failed") or p["errors"]: sys.exit(1)
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["plan", "shard", "finish"])
+    ap.add_argument("--sessions", type=int, default=20); ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--site", choices=SITES); ap.add_argument("--shard", type=int)
+    ap.add_argument("--stagger", type=float, default=20); ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    {"plan": plan, "shard": shard, "finish": finish}[a.cmd](a)
+
+if __name__ == "__main__": main()

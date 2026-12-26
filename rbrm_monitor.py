@@ -65,12 +65,34 @@ def login(account):
     if not smc.login_retry(): raise SystemExit("SMC login failed: " + account)
     return smc
 
+def check_decree(smc, found, bills, cat, site, dry, n):
+    """Judge every tracked bill of ONE decree from its receipt list (`found`) and store the result."""
+    for b in bills:
+        rid = b["receipt_id"]
+        if found is None or rid not in found: n["missing"] += 1; continue
+        code, notes, row = found[rid]
+        seen = {}
+        def details():
+            d = smc.receipt_details(rid)
+            if d and not b["lines_count"]: fill(b, d["items"], cat, dry)
+            if d: seen.update(header={k: v for k, v in d.items() if k != "items"}, items=d["items"])
+            return d
+        st = judge(b, code, notes, details, cat)
+        if not st: n["undecided"] += 1; continue
+        if code.upper().startswith("R") and not seen and not (b.get("site") or {}).get("items"): details()
+        n["read"] += 1
+        if dry: print(rid, code, b["state"], "->", st)
+        else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, "account": site, "category": C.classify(notes[-1]) if notes else None, **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
+
+def catalogue():
+    return C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")])
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--site", default="new", choices=["new", "old"]); ap.add_argument("--shard", type=int, default=1); ap.add_argument("--of", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    cat = C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")])
+    cat = catalogue()
     groups = {}
     for b in every("rbrm_bills", "receipt_id"):
         if b["state"] != "APPROVED" and ((b.get("site") or {}).get("account") or "new") == a.site: groups.setdefault(b["decree_number"], []).append(b)
@@ -79,23 +101,7 @@ def main():
     smc = login(a.site)
     n = {"read": 0, "missing": 0, "undecided": 0}
     for decree in todo:
-        found = receipts(smc, decree)
-        for b in groups[decree]:
-            rid = b["receipt_id"]
-            if found is None or rid not in found: n["missing"] += 1; continue
-            code, notes, row = found[rid]
-            seen = {}
-            def details():
-                d = smc.receipt_details(rid)
-                if d and not b["lines_count"]: fill(b, d["items"], cat, a.dry_run)
-                if d: seen.update(header={k: v for k, v in d.items() if k != "items"}, items=d["items"])
-                return d
-            st = judge(b, code, notes, details, cat)
-            if not st: n["undecided"] += 1; continue
-            if code.upper().startswith("R") and not seen and not (b.get("site") or {}).get("items"): details()
-            n["read"] += 1
-            if a.dry_run: print(rid, code, b["state"], "->", st)
-            else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, "account": a.site, "category": C.classify(notes[-1]) if notes else None, **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
+        check_decree(smc, receipts(smc, decree), groups[decree], cat, a.site, a.dry_run, n)
     print(n, "decrees:", len(todo))
 
 if __name__ == "__main__": main()
