@@ -1,49 +1,71 @@
 name: Refused bills repricing monitor
+# plan (1 job) -> read (up to 20 parallel SMC sessions, half per site) -> finish. READ-ONLY on the SMC site.
 on:
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
     inputs:
-      limit: {description: 'Decrees per session (0 = all)', default: '3'}
+      sessions: {description: 'Parallel sessions in total (2-20), half per site', default: '20'}
+      limit: {description: 'TEST: decrees per session (0 = all)', default: '3'}
       dry_run: {description: 'Write nothing', type: boolean, default: true}
 concurrency: rbrm-monitor
+env:
+  SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+  SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+  SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+  SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+  SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
 jobs:
-  discover:
-    strategy: {fail-fast: false, matrix: {site: [new, old]}}
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 90
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
       - run: pip install pandas openpyxl requests beautifulsoup4
-      - env:
-          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
-          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
-          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
-          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
-        run: python rbrm_discover.py ${{ matrix.site == 'old' && '--old' || '' }} ${{ inputs.dry_run && '--dry-run' || '' }}
+      - run: python -m unittest test_rbrm_core test_rbrm_monitor test_rbrm_shard
+      - id: plan
+        run: python rbrm_shard.py plan --sessions ${{ inputs.sessions || 20 }} --limit ${{ inputs.limit || 0 }}
+      - uses: actions/upload-artifact@v4
+        with: {name: rbrm-plan, path: rbrm_plan.json, retention-days: 1}
   read:
-    needs: discover
+    needs: plan
+    if: needs.plan.outputs.count > 0
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      matrix: {site: [new, old], shard: [1, 2, 3, 4, 5]}
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
       - run: pip install pandas openpyxl requests beautifulsoup4
-      - env:
-          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
-          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
-          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
-          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
-        run: python rbrm_monitor.py --site ${{ matrix.site }} --shard ${{ matrix.shard }} --of 5 --limit ${{ inputs.limit || 0 }} ${{ inputs.dry_run && '--dry-run' || '' }}
+      - uses: actions/download-artifact@v4
+        with: {name: rbrm-plan}
+      - run: python rbrm_shard.py shard --site ${{ matrix.site }} --shard ${{ matrix.shard }} ${{ inputs.dry_run && '--dry-run' || '' }}
+      - uses: actions/upload-artifact@v4
+        with: {name: 'rbrm-result-${{ matrix.site }}-${{ matrix.shard }}', path: results/, retention-days: 1}
+  finish:
+    needs: [plan, read]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install pandas openpyxl requests beautifulsoup4
+      - uses: actions/download-artifact@v4
+        with: {name: rbrm-plan}
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'rbrm-result-*', path: results}
+      - run: python rbrm_shard.py finish
