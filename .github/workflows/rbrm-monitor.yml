@@ -8,7 +8,22 @@ on:
       dry_run: {description: 'Write nothing', type: boolean, default: true}
 concurrency: rbrm-monitor
 jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install pandas openpyxl requests beautifulsoup4
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+        run: python rbrm_discover.py ${{ inputs.dry_run && '--dry-run' || '' }}
   read:
+    needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
