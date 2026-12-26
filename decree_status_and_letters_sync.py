@@ -783,7 +783,7 @@ def load_open_seed_rows(status_map: Dict[str, dict]) -> List[dict]:
         page = sb.select(
             SEED_TABLE,
             select="id,request_number,last_known_status,request_date",
-            filters={"offset": str(offset)},
+            filters={"offset": str(offset), "tracker_checked_at": "is.null"},   # the rest belong to smc_decree_tracker.py
             order="request_date.asc",
             limit=page_size,
         )
@@ -995,7 +995,7 @@ def sync_decree_numbers(session_wrapper, status_map: Dict[str, dict]) -> Dict[st
                 break
             for r in sb.select(
                 SEED_TABLE, select="id,request_number",
-                filters={"last_known_status": f"eq.{status}", "decree_number": "is.null"},
+                filters={"last_known_status": f"eq.{status}", "decree_number": "is.null", "tracker_checked_at": "is.null"},
                 order=order, limit=room,
             ):
                 targets.append((SEED_TABLE, r["id"], str(r["request_number"])))
