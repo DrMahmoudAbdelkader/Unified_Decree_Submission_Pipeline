@@ -1,0 +1,26 @@
+name: Refused bills fix (started from the app)
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: {description: 'rbrm_runs id (set by the app)', required: true}
+concurrency: rbrm-fix
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SMC_USER: ${{ secrets.SMC_OLD_USERNAME }}
+      SMC_PASS: ${{ secrets.SMC_OLD_PASSWORD }}
+      SMC_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
+      SMC_BASE_DIR: /tmp/smc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install pandas openpyxl requests beautifulsoup4
+      - run: python rbrm_fix_run.py
+      - if: failure() || cancelled()
+        run: python rbrm_fix_run.py --abort
