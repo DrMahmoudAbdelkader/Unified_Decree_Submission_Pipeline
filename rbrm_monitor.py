@@ -27,7 +27,7 @@ def receipts(smc, decree):
         rid = S.digits((i and i.get("value")) or td[0].get_text())
         parts = [BeautifulSoup(p, "html.parser").get_text(" ").strip() for p in re.split(r"<br\s*/?>", td[4].decode_contents())]
         notes[rid] = [p for p in parts if p]
-    return {x["receipt_id"]: (x["status"], notes.get(x["receipt_id"], [])) for x in rows}
+    return {x["receipt_id"]: (x["status"], notes.get(x["receipt_id"], []), x) for x in rows}
 
 def judge(bill, code, notes, details, cat):
     """-> new state, or None when it cannot be decided (the stored state is kept)."""
@@ -60,12 +60,17 @@ def main():
         for b in groups[decree]:
             rid = b["receipt_id"]
             if found is None or rid not in found: n["missing"] += 1; continue
-            code, notes = found[rid]
-            st = judge(b, code, notes, lambda: smc.receipt_details(rid), cat)
+            code, notes, row = found[rid]
+            seen = {}
+            def details():
+                d = smc.receipt_details(rid)
+                if d: seen.update(header={k: v for k, v in d.items() if k != "items"}, items=d["items"])
+                return d
+            st = judge(b, code, notes, details, cat)
             if not st: n["undecided"] += 1; continue
             n["read"] += 1
             if a.dry_run: print(rid, code, b["state"], "->", st)
-            else: db.update("rbrm_bills", rid, {"state": st, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
+            else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
     print(n, "decrees:", len(todo))
 
 if __name__ == "__main__": main()
