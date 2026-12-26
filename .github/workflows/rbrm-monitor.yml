@@ -1,0 +1,27 @@
+name: Refused bills repricing monitor
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      limit: {description: 'Decrees per session (0 = all)', default: '3'}
+      dry_run: {description: 'Write nothing', type: boolean, default: true}
+concurrency: rbrm-monitor
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: {shard: [1, 2, 3, 4, 5]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install pandas openpyxl requests beautifulsoup4
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+        run: python rbrm_monitor.py --shard ${{ matrix.shard }} --of 5 --limit ${{ inputs.limit || 0 }} ${{ inputs.dry_run && '--dry-run' || '' }}
