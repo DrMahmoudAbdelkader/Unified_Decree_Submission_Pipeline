@@ -41,6 +41,23 @@ def judge(bill, code, notes, details, cat):
     if len(items) - len(p["unmapped"]) < bill["lines_count"]: return "OUTSTANDING"
     return C.state(code, notes, p["reduction"], float(bill["reduction"]))
 
+def fill(bill, items, cat, dry):
+    """A discovered bill has no lines yet: store the lines priced above the 2017 list."""
+    lines = []
+    for i in items:
+        e = cat.get(C.norm(i["Item_Name"], False)); qty = float(i["Quantity"]) or 1; unit = float(i["Price"]) / qty
+        if not e or unit <= e["price_2017"] + C.TOL / qty: continue
+        m = re.search(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", i.get("Dispensing_Date") or "")
+        lines.append({"receipt_id": bill["receipt_id"], "line_no": len(lines) + 1, "dispensing_date": f"{m[3]}-{int(m[2]):02d}-{int(m[1]):02d}" if m else None,
+                      "item_name": i["Item_Name"], "service_code": e["code"], "qty": qty, "unit_2023": round(unit, 2), "price_2017": e["price_2017"]})
+    if not lines: return
+    old = sum(x["qty"] * x["unit_2023"] for x in lines); new = sum(x["qty"] * x["price_2017"] for x in lines)
+    totals = {"lines_count": len(lines), "value_2023": round(old, 2), "value_2017": round(new, 2), "reduction": round(old - new, 2)}
+    bill.update(totals)
+    if not dry:
+        db.upsert("rbrm_lines", lines, "receipt_id,line_no")
+        db.update("rbrm_bills", bill["receipt_id"], totals, "receipt_id")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--shard", type=int, default=1); ap.add_argument("--of", type=int, default=1)
@@ -64,6 +81,7 @@ def main():
             seen = {}
             def details():
                 d = smc.receipt_details(rid)
+                if d and not b["lines_count"]: fill(b, d["items"], cat, a.dry_run)
                 if d: seen.update(header={k: v for k, v in d.items() if k != "items"}, items=d["items"])
                 return d
             st = judge(b, code, notes, details, cat)
