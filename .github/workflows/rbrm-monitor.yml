@@ -9,6 +9,7 @@ on:
 concurrency: rbrm-monitor
 jobs:
   discover:
+    strategy: {fail-fast: false, matrix: {site: [new, old]}}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -17,26 +18,32 @@ jobs:
         with: {python-version: '3.11'}
       - run: pip install pandas openpyxl requests beautifulsoup4
       - env:
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
           SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
-        run: python rbrm_discover.py ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python rbrm_discover.py ${{ matrix.site == 'old' && '--old' || '' }} ${{ inputs.dry_run && '--dry-run' || '' }}
   read:
     needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      matrix: {shard: [1, 2, 3, 4, 5]}
+      matrix: {site: [new, old], shard: [1, 2, 3, 4, 5]}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
       - run: pip install pandas openpyxl requests beautifulsoup4
       - env:
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
           SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
-        run: python rbrm_monitor.py --shard ${{ matrix.shard }} --of 5 --limit ${{ inputs.limit || 0 }} ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python rbrm_monitor.py --site ${{ matrix.site }} --shard ${{ matrix.shard }} --of 5 --limit ${{ inputs.limit || 0 }} ${{ inputs.dry_run && '--dry-run' || '' }}
