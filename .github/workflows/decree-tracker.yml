@@ -1,0 +1,46 @@
+# Independent decree request tracker (smc_decree_tracker.py): SMC website -> decree_request_month_seed.
+# First run: start it by hand. It reads everything from start_date to today; if it is not finished in time, run it again.
+# Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SMC_USERNAME, SMC_PASSWORD
+name: Decree Request Tracker (daily)
+concurrency:
+  group: decree-tracker
+  cancel-in-progress: false
+on:
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Track requests from this date (YYYY-MM-DD)"
+        default: "2026-11-10"
+      sessions:
+        description: "Parallel SMC sessions (1-30)"
+        default: "10"
+      refetch_all:
+        description: "Read every request's details again"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --disable-pip-version-check --quiet requests beautifulsoup4
+      - name: Tests
+        run: python -m unittest tests.test_decree_tracker
+      - name: Track
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_USERNAME: ${{ secrets.SMC_USERNAME }}
+          SMC_PASSWORD: ${{ secrets.SMC_PASSWORD }}
+          START_DATE: ${{ github.event.inputs.start_date || '2026-11-10' }}
+          SESSIONS: ${{ github.event.inputs.sessions || '10' }}
+          REFETCH_ALL: ${{ github.event.inputs.refetch_all || 'false' }}
+        run: python smc_decree_tracker.py
