@@ -5,7 +5,7 @@ import rbrm_monitor as M
 import sf_receipt_sync as S
 import supabase_client as db
 
-def new_stubs(smc, rows, known):
+def new_stubs(smc, rows, known, account="new"):
     patients = {r["decree"]: r for r in rows}
     stubs, unread, refused = [], [], 0
     for decree, p in patients.items():
@@ -16,16 +16,16 @@ def new_stubs(smc, rows, known):
             refused += 1
             if rid not in known:
                 stubs.append({"receipt_id": rid, "decree_number": decree, "national_id": p["patient_id"], "lines_count": 0, "value_2023": 0, "value_2017": 0,
-                              "reduction": 0, "site": {**row, "notes": notes, "patient_name": p["patient_name"]}})
+                              "reduction": 0, "site": {**row, "notes": notes, "patient_name": p["patient_name"], "account": account}})
     return stubs, unread, refused
 
 def main():
-    smc = S.SMC(os.environ.get("SMC_BASE_URL", S.BASE_URL_DEFAULT), os.environ["SMC_RECEIPTS_USERNAME"], os.environ["SMC_RECEIPTS_PASSWORD"], *S.SITE_DEFAULTS["new"])
-    if not smc.login_retry(): raise SystemExit("SMC login failed")
+    account = "old" if "--old" in sys.argv else "new"
+    smc = M.login(account)
     rows, total = smc.card_rows("R01", dt.date(2000, 1, 1), S.cairo_today())
     if len(rows) < total: raise SystemExit(f"dashboard says {total} bills but only {len(rows)} rows were read")
     known = {b["receipt_id"] for b in M.every("rbrm_bills", "receipt_id")}
-    stubs, unread, refused = new_stubs(smc, rows, known)
+    stubs, unread, refused = new_stubs(smc, rows, known, account)
     print(f"dashboard bills {total} | refused receipts found {refused} | new {len(stubs)} | decrees not read {len(unread)}")
     if "--dry-run" not in sys.argv:
         for i in range(0, len(stubs), 200): db.insert_many("rbrm_bills", stubs[i:i + 200])

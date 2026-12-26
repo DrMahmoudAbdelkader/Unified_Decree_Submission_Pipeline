@@ -58,19 +58,25 @@ def fill(bill, items, cat, dry):
         db.upsert("rbrm_lines", lines, "receipt_id,line_no")
         db.update("rbrm_bills", bill["receipt_id"], totals, "receipt_id")
 
+def login(account):
+    k = "SMC_OLD" if account == "old" else "SMC_RECEIPTS"
+    base = (os.environ.get("SMC_OLD_BASE_URL") if account == "old" else os.environ.get("SMC_BASE_URL")) or S.BASE_URL_DEFAULT
+    smc = S.SMC(base, os.environ[k + "_USERNAME"], os.environ[k + "_PASSWORD"], *S.SITE_DEFAULTS[account])
+    if not smc.login_retry(): raise SystemExit("SMC login failed: " + account)
+    return smc
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--shard", type=int, default=1); ap.add_argument("--of", type=int, default=1)
+    ap.add_argument("--site", default="new", choices=["new", "old"]); ap.add_argument("--shard", type=int, default=1); ap.add_argument("--of", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     cat = C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")])
     groups = {}
     for b in every("rbrm_bills", "receipt_id"):
-        if b["state"] != "APPROVED": groups.setdefault(b["decree_number"], []).append(b)
+        if b["state"] != "APPROVED" and ((b.get("site") or {}).get("account") or "new") == a.site: groups.setdefault(b["decree_number"], []).append(b)
     todo = sorted(groups)[a.shard - 1::a.of]
     if a.limit: todo = todo[:a.limit]
-    smc = S.SMC(os.environ.get("SMC_BASE_URL", S.BASE_URL_DEFAULT), os.environ["SMC_RECEIPTS_USERNAME"], os.environ["SMC_RECEIPTS_PASSWORD"], *S.SITE_DEFAULTS["new"])
-    if not smc.login_retry(): raise SystemExit("SMC login failed")
+    smc = login(a.site)
     n = {"read": 0, "missing": 0, "undecided": 0}
     for decree in todo:
         found = receipts(smc, decree)
@@ -86,9 +92,10 @@ def main():
                 return d
             st = judge(b, code, notes, details, cat)
             if not st: n["undecided"] += 1; continue
+            if code.upper().startswith("R") and not seen and not (b.get("site") or {}).get("items"): details()
             n["read"] += 1
             if a.dry_run: print(rid, code, b["state"], "->", st)
-            else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
+            else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, "account": a.site, "category": C.classify(notes[-1]) if notes else None, **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
     print(n, "decrees:", len(todo))
 
 if __name__ == "__main__": main()
