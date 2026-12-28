@@ -275,6 +275,7 @@ def main():
     run = db("GET", "hio_run", params={"id": "eq.1", "select": "*"})[0]
     if run["status"] == "CANCEL": return run_row(status="CANCELLED")
     if run["status"] != "QUEUED": return print("no queued run")
+    stage = "reading the app data"
     try:
         mode, ids = run["mode"], run["ids"]
         run_row(status="RUNNING")
@@ -286,7 +287,9 @@ def main():
         if not approvals: raise RuntimeError("no unclaimed dispensing on the chosen approvals")
         site = Site()
         login = lambda: site.login(os.environ["HIO_USER"], os.environ["HIO_PASSWORD"])
+        stage = "logging in to the HIO site"
         login()
+        stage = "reading the HIO lists" if mode == "sync" else "processing approvals"
         if mode == "sync": sync(site, approvals)
         else:
             index = {}
@@ -307,8 +310,11 @@ def main():
     except Cancelled:
         run_row(status="CANCELLED", captcha_image=None); print("cancelled")
     except Exception as e:
-        run_row(status="FAILED", message=f"{type(e).__name__}: {e}", captcha_image=None)
-        sys.exit("failed")
+        run_row(status="FAILED", message=f"{stage}: {type(e).__name__}: {e}", captcha_image=None)
+        # public log: our own fixed texts or an HTTP status, never URLs or page content
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        safe = str(e) if type(e) is RuntimeError else f"HTTP {code}" if code else "details are in the app"
+        sys.exit(f"failed while {stage}: {type(e).__name__}: {safe}")
 
 if __name__ == "__main__":
     try: main()
