@@ -1,4 +1,4 @@
-# Started by the app (Edge Function "hio"). What to do is read from the hio_run table. No upload / submit code exists.
+# Started by the app (Edge Function "hio"). What to do is read from the hio_run table. It never submits an invoice.
 # Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, HIO_USER, HIO_PASSWORD
 # PUBLIC REPOSITORY: never print patient data; details go to the database only.
 name: HIO portal
@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install --disable-pip-version-check --quiet requests==2.32.3 beautifulsoup4==4.12.3 ddddocr==1.5.6 pillow==10.4.0
+      - run: pip install --disable-pip-version-check --quiet requests==2.32.3 beautifulsoup4==4.12.3 ddddocr==1.5.6 pillow==10.4.0 pymupdf==1.24.10
       - run: python hio_worker.py
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
