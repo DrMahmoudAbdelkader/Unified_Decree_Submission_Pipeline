@@ -1,4 +1,4 @@
-"""HIO portal worker, run by .github/workflows/hio.yml. It cannot upload attachments or submit an invoice.
+"""HIO portal worker, run by .github/workflows/hio.yml. It never submits an invoice.
   sync  : where is each approval on the site (pending invoices / new decisions / not found)
   check : compare the app's unclaimed dispensing with the pending invoice, change nothing
   apply : add only what is missing, then compare again
@@ -14,7 +14,7 @@ LOGIN_URL = BASE + "ProviderLogin.aspx"
 C, I = "ctl00$ContentPlaceHolder1$", "ContentPlaceHolder1_"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
-CAPTCHA_DIGITS, LOGIN_ATTEMPTS = 5, 5       # hard cap to avoid locking the account
+CAPTCHA_DIGITS, LOGIN_ATTEMPTS = 5, 3       # 2 by OCR, then 1 typed by you; low to avoid locking the account
 _ocr = None
 
 class Cancelled(Exception): pass
@@ -98,8 +98,9 @@ class Site:
                             "Accept-Language": "en-US,en;q=0.9,ar;q=0.8"})
 
     def login(s, user, password):
-        unreadable = 0
+        unreadable, said = 0, []
         for attempt in range(1, LOGIN_ATTEMPTS + 1):
+            typed = attempt == LOGIN_ATTEMPTS      # if a typed code fails too, the OCR is not the problem
             while True:
                 r = s.h.get(LOGIN_URL, timeout=60); r.raise_for_status()
                 soup = make_soup(r.text); form = fields_from(soup)
@@ -108,6 +109,7 @@ class Site:
                 img_url = urljoin(r.url, img["src"]) if img is not None and img.get("src") else \
                     urljoin(r.url, "CaptchaImage.ashx?t=%d" % int(time.time() * 1000))
                 c = s.h.get(img_url, timeout=60, headers={"Referer": r.url}); c.raise_for_status()
+                if typed: code = ask_app(c.content).strip(); break
                 code = ocr_captcha(c.content)
                 if len(code) == CAPTCHA_DIGITS: break
                 unreadable += 1                       # a fresh image costs no login attempt
@@ -117,8 +119,11 @@ class Site:
             r = s.h.post(LOGIN_URL, data=form, timeout=60, allow_redirects=True, headers={"Referer": LOGIN_URL, "Origin": ORIGIN})
             r.raise_for_status()
             if "txtloginName" not in r.text and "ProviderLogin" not in r.url: return
+            label = make_soup(r.text).find(id=re.compile(r"(lbl|Label).*(msg|error|mess)", re.I))
+            said.append(f"{attempt} ({'typed' if typed else 'OCR'}): {label.get_text(' ', strip=True) if label else 'no message'}")
             time.sleep(0.5)
-        raise RuntimeError(f"login failed after {LOGIN_ATTEMPTS} attempts; stopped to avoid locking the account")
+        hint = " | a secret starts or ends with a space" if user != user.strip() or password != password.strip() else ""
+        raise RuntimeError(f"login failed after {LOGIN_ATTEMPTS} attempts. Site said: {'; '.join(said)}{hint}")
 
     # ------------------------------------------------------------ pages
     def _take(s, r):
@@ -130,14 +135,14 @@ class Site:
         d = fields_from(s.page)
         for e in s.page.select("input[disabled][name]"): d.pop(e["name"], None)   # as the browser does
         return d
-    def post(s, target="", button=None, arg="", **changes):
+    def post(s, target="", button=None, arg="", files=None, **changes):
         d = s.fields(); d.update({k if k.startswith("ctl00") else C + k: v for k, v in changes.items()})
         d["__EVENTTARGET"], d["__EVENTARGUMENT"] = (target if target.startswith("ctl00") else C + target) if target else "", arg
         if button:
             b = s.page.select_one(f'[name="{C + button}"]')
             if not b: raise RuntimeError(f"button {button} is not on the page")
             d[C + button] = b.get("value", "")
-        s._take(s.h.post(s.url, data=d, timeout=600, headers={"Referer": s.url, "Origin": ORIGIN}))
+        s._take(s.h.post(s.url, data=d, files=files, timeout=600, headers={"Referer": s.url, "Origin": ORIGIN}))
     def pick(s, name, value): s.post(target=name, **{name: value})
     def options(s, name):
         return {o.get("value"): o.text.strip() for o in s.page.select(f'[name="{C + name}"] option') if o.get("value") not in (None, "0", "-1")}
@@ -207,7 +212,79 @@ def compare(want, site_items):
                     "app_qty": a and a["qty"], "app_price": a and a["price"], "site_qty": b and b[0], "site_price": b and b[1]})
     return out
 
-def add_service(site, code, qty, index):
+# ------------------------------------------------------------------ bill period and attachment
+def bill_plan(approval_id, lines):
+    """(from, to, lines of this bill). The period chosen in the app wins."""
+    days = sorted({l["service_date"][:10] for l in lines if l["service_date"]})
+    saved = db("GET", "hio_plan", params={"approval_id": "eq." + approval_id})
+    if saved: kind, start, end = saved[0]["kind"], saved[0]["bill_from"], saved[0]["bill_to"]
+    else:
+        stays = db("GET", "purchases", params={"approval_id": "eq." + approval_id, "stay_to": "not.is.null", "claim_id": "is.null", "select": "stay_to"})
+        if stays: kind, start, end = "in", lines[0]["issue_date"][:10], max(s["stay_to"][:10] for s in stays)
+        elif len(days) == 1: kind, start, end = "out", days[0], days[0]
+        else: raise RuntimeError("several dispensing dates and no bill period: open the approval in the app and choose it")
+    chosen = [l for l in lines if start <= (l["service_date"] or "")[:10] <= end]
+    if not chosen: raise RuntimeError("no dispensing inside the chosen bill period")
+    if kind == "in" and len(chosen) != len(lines): raise RuntimeError("inpatient: some dispensing is outside the stay period")
+    return start, end, chosen
+
+def period(site):
+    rows = site.table("grdInvoice")
+    return (rows[0][1][:10], rows[0][2][:10]) if rows and len(rows[0]) > 2 else ("", "")
+
+def set_period(site, start, end):
+    if period(site) == (start, end): return
+    button = site.page.select_one(f'[name="{C}btnExcute"]')
+    if not button or button.has_attr("disabled"): raise RuntimeError("the site does not allow changing the bill period now")
+    site.post(target="txtEnd", txtStart=start, txtEnd=end)
+    site.post(button="btnExcute", txtStart=start, txtEnd=end)
+    if period(site) != (start, end): raise RuntimeError("the site did not save the bill period: " + site.text("lbmsgExcute"))
+
+def delete_code(site, kind, code):
+    grid = "grdextraservice" if kind == "S" else "grdExtraDrug"
+    for _ in range(20):
+        n = next((n for n, r in enumerate(site.table(grid)) if len(r) > 2 and r[2] == str(code)), None)
+        if n is None: return
+        site.post(target=grid, arg=f"Delete${n}")
+    raise RuntimeError(f"could not delete code {code}")
+
+def make_pdf(parts):
+    """merge the PDFs; the site rejects 1MB and more, so re-render in grey until it fits"""
+    import fitz
+    doc = fitz.open()
+    for data in parts: doc.insert_pdf(fitz.open(stream=data, filetype="pdf"))
+    data = doc.tobytes(garbage=4, deflate=True)
+    for dpi, quality in ((150, 70), (120, 60), (100, 50), (85, 40)):
+        if len(data) < 1_000_000: break
+        small = fitz.open()
+        for page in doc:
+            new = small.new_page(width=page.rect.width, height=page.rect.height)
+            new.insert_image(new.rect, stream=page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY).tobytes("jpg", jpg_quality=quality))
+        data = small.tobytes(garbage=4, deflate=True)
+    if len(data) >= 1_000_000: raise RuntimeError(f"the PDF is still {len(data) // 1024} KB after compression")
+    return data
+
+def stored_pdfs(folder):
+    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+    h, base = {"apikey": key, "Authorization": "Bearer " + key}, os.environ["SUPABASE_URL"] + "/storage/v1/object/"
+    r = requests.post(base + "list/hio-docs", headers=h, json={"prefix": folder, "limit": 100, "sortBy": {"column": "name", "order": "asc"}}, timeout=60)
+    r.raise_for_status()
+    out = []
+    for f in r.json():
+        d = requests.get(base + f"hio-docs/{folder}/{f['name']}", headers=h, timeout=120); d.raise_for_status(); out.append(d.content)
+    return out
+
+def attach(site, approval_id, start, log):
+    if site.table("grdDoc"): log.append("the invoice already has an attachment: nothing uploaded"); return True
+    parts = stored_pdfs(f"{approval_id}/{start}")
+    if not parts: log.append("items done; no PDF was uploaded in the app for this bill"); return False
+    pdf = make_pdf(parts)
+    site.post(button="btnUpload", files={C + "FileUpload1": ("attachment.pdf", pdf, "application/pdf")}, drpDocType="7")
+    if not site.table("grdDoc"): raise RuntimeError("the site did not keep the attachment: " + site.text("lbmsg_doc"))
+    log.append(f"attached {len(pdf) // 1024} KB PDF")
+    return True
+
+def add_service(site, code, qty, price, index):
     if not index:                                     # walk the site's category tree once
         for m in list(site.options("radMasterClass")):
             site.pick("radMasterClass", m)
@@ -217,11 +294,16 @@ def add_service(site, code, qty, index):
     if str(code) not in index: raise RuntimeError(f"service {code} is not offered by the site")
     m, c = index[str(code)]
     site.pick("radMasterClass", m); site.pick("drpClassification", c); site.pick("drpservice", str(code))
-    site.post(target="btnAdd", txtServiceID=str(code), txtCount=f"{qty:g}")
+    box = site.page.select_one(f'[name="{C}txtservicePrice"]')   # editable only when the site has no fixed price
+    extra = {"txtservicePrice": f"{price:g}"} if price and box and not box.has_attr("disabled") and not box.get("value") else {}
+    site.post(target="btnAdd", txtServiceID=str(code), txtCount=f"{qty:g}", **extra)
 
-def add_drug(site, code, qty, category):
+def add_drug(site, code, qty, price, category):
     def save():
-        site.pick("drpdrug", str(code)); site.post(button="btndrugsave", txtDrugCount=f"{qty:g}")
+        site.pick("drpdrug", str(code))
+        box = site.page.select_one(f'[name="{C}txtprice"]')
+        extra = {"txtprice": f"{price:g}"} if price and box and not box.has_attr("disabled") and not box.get("value") else {}
+        site.post(button="btndrugsave", txtDrugCount=f"{qty:g}", **extra)
     if str(code) in site.options("drpdrug"): return save()
     for main in list(site.options("radDrugMain")):
         site.pick("radDrugMain", main)
@@ -245,31 +327,42 @@ def sync(site, approvals):
         state = "PENDING" if hit else "NEW" if any(number in r for r in new) else "NOT_FOUND"
         job_row(approval_id, site_state=state, invoice_no=(hit[-1] or None) if hit else None)
 
-def one(site, lines, apply, allow_extra, index):
+def one(site, approval_id, lines, apply, replace, index):
     """returns the job fields for one approval"""
-    want = plan(lines)
+    start, end, lines = bill_plan(approval_id, lines)
+    want, log = plan(lines), []
     if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]):
-        return {"status": "NOT_PENDING", "log": ["not in pending invoices: run the site status update; a new decision must be accepted on the site first"]}
+        return {"status": "NOT_PENDING", "log": ["not in pending invoices: a new decision must be accepted on the site first"]}
     inv = invoice_no(site)
     if not inv: return {"status": "NOT_PENDING", "site_state": "PENDING", "log": ["the site shows no invoice for this approval"]}
-    diff, log = compare(want, on_invoice(site)), []
-    states = {d["state"] for d in diff}
+    diff = compare(want, on_invoice(site))
     result = lambda status: {"status": status, "site_state": "PENDING", "invoice_no": inv, "diff": diff, "log": log}
-    if states <= {"ok"}: return result("MATCHED")
-    if not apply or ("missing" not in states and "qty" not in states and allow_extra): return result("CHECKED")
-    if "qty" in states or ("extra" in states and not allow_extra):
-        log.append("nothing was added: the invoice has items that conflict with the app")
+    log.append(f"bill period in app {start} to {end}; on site {' to '.join(period(site))}")
+    if not apply: return result("MATCHED" if all(d["state"] == "ok" for d in diff) and period(site) == (start, end) else "CHECKED")
+    wrong = [d for d in diff if d["state"] in ("extra", "qty")]
+    if wrong and not replace:
+        log.append("nothing changed: the invoice has other items or quantities (tick the delete option to replace them)")
         return result("REVIEW")
     try:
-        for d in [d for d in diff if d["state"] == "missing"]:
+        set_period(site, start, end)
+        for d in wrong: run_row(); delete_code(site, d["list"], d["code"])
+        have = on_invoice(site)
+        for d in diff:
+            key = (d["list"], d["code"])
+            if key not in want or key in have: continue
             run_row()                                  # heartbeat and cancel
-            w = want[(d["list"], d["code"])]
-            add_service(site, d["code"], w["qty"], index) if d["list"] == "S" else add_drug(site, d["code"], w["qty"], w["category"])
+            w = want[key]
+            if d["list"] == "S": add_service(site, d["code"], w["qty"], w["price"], index)
+            else: add_drug(site, d["code"], w["qty"], w["price"], w["category"])
+            if site.text("lbAlert"): log.append(f"site alert for {d['code']}: {site.text('lbAlert')}")
+        diff = compare(want, on_invoice(site))         # trust only what the invoice shows now
+        if any(d["state"] != "ok" for d in diff): return result("REVIEW")
+        return result("ATTACHED" if attach(site, approval_id, start, log) else "ITEMS_ADDED")
     except (Cancelled, SessionLost): raise
-    except Exception as e: log.append(f"{type(e).__name__}: {e}")
-    diff = compare(want, on_invoice(site))            # trust only what the invoice shows now
-    states = {d["state"] for d in diff}
-    return result("ITEMS_ADDED" if states <= ({"ok", "extra"} if allow_extra else {"ok"}) else "REVIEW")
+    except Exception as e:
+        log.append(f"{type(e).__name__}: {e}")
+        diff = compare(want, on_invoice(site))
+        return result("FAILED")
 
 def main():
     run = db("GET", "hio_run", params={"id": "eq.1", "select": "*"})[0]
@@ -286,17 +379,17 @@ def main():
             if rows: approvals[approval_id], lines[approval_id] = rows[0], rows
         if not approvals: raise RuntimeError("no unclaimed dispensing on the chosen approvals")
         site = Site()
-        login = lambda: site.login(os.environ["HIO_USER"], os.environ["HIO_PASSWORD"])
+        login = lambda: site.login(os.environ["HIO_USER"].strip("\r\n"), os.environ["HIO_PASSWORD"].strip("\r\n"))
         stage = "logging in to the HIO site"
         login()
         stage = "reading the HIO lists" if mode == "sync" else "processing approvals"
         if mode == "sync": sync(site, approvals)
         else:
-            index = {}
+            index, outcome = {}, {}
             for done, approval_id in enumerate(approvals, 1):
                 run_row()
                 for retry in (True, False):
-                    try: fields = one(site, lines[approval_id], mode == "apply", run["allow_extra"], index)
+                    try: fields = one(site, approval_id, lines[approval_id], mode == "apply", run["allow_extra"], index)
                     except SessionLost:
                         if retry: login(); continue
                         fields = {"status": "FAILED", "log": ["the site session was lost twice"]}
@@ -304,16 +397,19 @@ def main():
                     except Exception as e: fields = {"status": "FAILED", "log": [f"{type(e).__name__}: {e}"]}
                     break
                 job_row(approval_id, mode=mode, **fields)
+                outcome[fields["status"]] = outcome.get(fields["status"], 0) + 1
                 run_row(done=done)
         run_row(status="DONE", captcha_image=None)
-        print("finished")
+        if mode == "sync": return print("finished: sync (reads the lists only)")
+        print("finished:", mode, outcome)             # counts only
+        if set(outcome) & {"FAILED", "REVIEW", "NOT_PENDING"}: sys.exit("some approvals were not completed: see the app")
     except Cancelled:
         run_row(status="CANCELLED", captcha_image=None); print("cancelled")
     except Exception as e:
         run_row(status="FAILED", message=f"{stage}: {type(e).__name__}: {e}", captcha_image=None)
         # public log: our own fixed texts or an HTTP status, never URLs or page content
         code = getattr(getattr(e, "response", None), "status_code", None)
-        safe = str(e) if type(e) is RuntimeError else f"HTTP {code}" if code else "details are in the app"
+        safe = str(e).split(" Site said:")[0] if type(e) is RuntimeError else f"HTTP {code}" if code else "details are in the app"
         sys.exit(f"failed while {stage}: {type(e).__name__}: {safe}")
 
 if __name__ == "__main__":
