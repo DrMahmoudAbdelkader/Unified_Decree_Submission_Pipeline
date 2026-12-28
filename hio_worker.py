@@ -299,20 +299,50 @@ def add_service(site, code, qty, price, index):
     site.post(target="btnAdd", txtServiceID=str(code), txtCount=f"{qty:g}", **extra)
 
 def add_drug(site, code, qty, price, category):
-    def save():
-        site.pick("drpdrug", str(code))
-        box = site.page.select_one(f'[name="{C}txtprice"]')
-        extra = {"txtprice": f"{price:g}"} if price and box and not box.has_attr("disabled") and not box.get("value") else {}
-        site.post(button="btndrugsave", txtDrugCount=f"{qty:g}", **extra)
-    if str(code) in site.options("drpdrug"): return save()
-    for main in list(site.options("radDrugMain")):
-        site.pick("radDrugMain", main)
-        if str(code) in site.options("drpdrug"): return save()
-        for value, label in list(site.options("drpSubDrugCLass").items()):
-            if label != (category or "").strip(): continue
-            site.pick("drpSubDrugCLass", value)
-            if str(code) in site.options("drpdrug"): return save()
-    raise RuntimeError(f"drug {code} not found under '{category}'")
+    """choose by the drug's code box, as a person does, and save only if the site really selected that drug"""
+    def choose():
+        site.post(target="txtDrugID", txtDrugID=str(code))
+        chosen = site.page.select_one(f'[name="{C}drpdrug"] option[selected]')
+        return bool(chosen) and chosen.get("value") == str(code)
+    def find():
+        if choose(): return True
+        for main in list(site.options("radDrugMain")):
+            site.pick("radDrugMain", main)
+            if choose(): return True
+            for value, label in list(site.options("drpSubDrugCLass").items()):
+                if label != (category or "").strip(): continue
+                site.pick("drpSubDrugCLass", value)
+                if choose(): return True
+        return False
+    if not find(): raise RuntimeError(f"drug {code} was not found on the site")
+    box = site.page.select_one(f'[name="{C}txtprice"]')
+    extra = {}
+    if box and not box.has_attr("disabled"):          # the site has no fixed price for it
+        if not price: raise RuntimeError(f"drug {code}: the app has no single unit price for it")
+        extra["txtprice"] = f"{price:g}"
+    site.post(button="btndrugsave", txtDrugID=str(code), txtDrugCount=f"{qty:g}", **extra)
+
+def add_missing(site, missing, want, index, reopen, log):
+    """one item failing or raising a warning must not stop the others: reopen the approval for a clean form"""
+    dirty = False
+    for key in missing:
+        w, error = want[key], ""
+        for _ in range(2):
+            run_row()                                  # heartbeat and cancel
+            try:
+                if dirty: reopen(); dirty = False
+                if key in on_invoice(site): break
+                if key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index)
+                else: add_drug(site, key[1], w["qty"], w["price"], w["category"])
+                if site.text("lbAlert"):
+                    log.append(f"site warning for {key[1]}: {site.text('lbAlert')}")
+                    dirty = True
+                if key in on_invoice(site): break
+                error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
+            except (Cancelled, SessionLost): raise
+            except Exception as e: error = f"{type(e).__name__}: {e}"
+            dirty = True
+        else: log.append(f"NOT ADDED {key[1]} {w['name']}: {error}")
 
 # ------------------------------------------------------------------ modes
 def sync(site, approvals):
@@ -343,26 +373,27 @@ def one(site, approval_id, lines, apply, replace, index):
     if wrong and not replace:
         log.append("nothing changed: the invoice has other items or quantities (tick the delete option to replace them)")
         return result("REVIEW")
+    def reopen():
+        if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]): raise RuntimeError("could not reopen the invoice")
     try:
         set_period(site, start, end)
         for d in wrong: run_row(); delete_code(site, d["list"], d["code"])
         have = on_invoice(site)
-        for d in diff:
-            key = (d["list"], d["code"])
-            if key not in want or key in have: continue
-            run_row()                                  # heartbeat and cancel
-            w = want[key]
-            if d["list"] == "S": add_service(site, d["code"], w["qty"], w["price"], index)
-            else: add_drug(site, d["code"], w["qty"], w["price"], w["category"])
-            if site.text("lbAlert"): log.append(f"site alert for {d['code']}: {site.text('lbAlert')}")
+        add_missing(site, [k for k in want if k not in have], want, index, reopen, log)
+        reopen()
         diff = compare(want, on_invoice(site))         # trust only what the invoice shows now
-        if any(d["state"] != "ok" for d in diff): return result("REVIEW")
-        return result("ATTACHED" if attach(site, approval_id, start, log) else "ITEMS_ADDED")
     except (Cancelled, SessionLost): raise
     except Exception as e:
         log.append(f"{type(e).__name__}: {e}")
-        diff = compare(want, on_invoice(site))
         return result("FAILED")
+    try: attached = attach(site, approval_id, start, log)   # even if an item failed
+    except (Cancelled, SessionLost): raise
+    except Exception as e:
+        log.append(f"attachment failed: {type(e).__name__}: {e}")
+        attached = None
+    ok = sum(d["state"] == "ok" for d in diff)
+    if ok < len(diff): return result("PARTIAL" if ok else "FAILED")
+    return result("ATTACH_FAILED" if attached is None else "ATTACHED" if attached else "ITEMS_ADDED")
 
 def main():
     run = db("GET", "hio_run", params={"id": "eq.1", "select": "*"})[0]
@@ -402,7 +433,7 @@ def main():
         run_row(status="DONE", captcha_image=None)
         if mode == "sync": return print("finished: sync (reads the lists only)")
         print("finished:", mode, outcome)             # counts only
-        if set(outcome) & {"FAILED", "REVIEW", "NOT_PENDING"}: sys.exit("some approvals were not completed: see the app")
+        if set(outcome) & {"FAILED", "REVIEW", "NOT_PENDING", "PARTIAL", "ATTACH_FAILED"}: sys.exit("some approvals were not completed: see the app")
     except Cancelled:
         run_row(status="CANCELLED", captcha_image=None); print("cancelled")
     except Exception as e:
