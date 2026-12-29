@@ -131,7 +131,24 @@ class Site:
     def _take(s, r):
         r.raise_for_status()
         if "ProviderLogin" in r.url: raise SessionLost()
-        s.url, s.page = r.url, make_soup(r.text)
+        # ASP.NET UpdatePanel can return an error envelope with HTTP 200, e.g.
+        # the real HAR's `0|error|500||`. Never parse that as an empty HTML page:
+        # doing so discards the current viewstate/form and makes later actions
+        # operate on stale or nonexistent controls.
+        body = r.text or ""
+        failure = re.match(r"^\s*0\|error\|(\d+)\|", body)
+        if failure:
+            raise RuntimeError(
+                f"HIO ASP.NET postback failed (server error {failure.group(1)}); "
+                "the current form was preserved. Reopen the invoice and retry the step."
+            )
+        # A successful partial UpdatePanel response is not a whole HTML page.
+        # The worker deliberately sends ordinary full postbacks; if that ever
+        # changes, fail closed rather than replacing the page with an empty parse.
+        soup = make_soup(body)
+        if not soup.find("form") and not soup.find(id=re.compile(r"grd|UpdatePanel", re.I)):
+            raise RuntimeError("HIO returned an unexpected non-page response; current form was preserved")
+        s.url, s.page = r.url, soup
     def get(s, path): s._take(s.h.get(urljoin(BASE, path), timeout=120, headers={"Referer": BASE + "HomeHospital.aspx"}))
     def fields(s):
         d = fields_from(s.page)
