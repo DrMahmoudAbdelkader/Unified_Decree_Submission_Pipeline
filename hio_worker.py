@@ -146,6 +146,8 @@ class Site:
     def pick(s, name, value): s.post(target=name, **{name: value})
     def options(s, name):
         return {o.get("value"): o.text.strip() for o in s.page.select(f'[name="{C + name}"] option') if o.get("value") not in (None, "0", "-1")}
+    def text(s, i):
+        e = s.page.select_one("#" + I + i); return e.get_text(" ", strip=True) if e else ""
     def table(s, tid):
         t = s.page.select_one("#" + I + tid)
         return [[c.get_text(" ", strip=True) for c in tr.find_all("td", recursive=False)] for tr in t.find_all("tr") if tr.find("td", recursive=False)] if t else []
