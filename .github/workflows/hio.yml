@@ -20,7 +20,8 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: .github/workflows/hio.yml
-      - uses: actions/cache@v4
+      # restore and save are separate: the combined action saves only when the job succeeds, so a PARTIAL run lost the index
+      - uses: actions/cache/restore@v4
         with:
           path: hio_index.json
           key: hio-index-${{ github.run_id }}
@@ -34,6 +35,12 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           HIO_USER: ${{ secrets.HIO_USER }}
           HIO_PASSWORD: ${{ secrets.HIO_PASSWORD }}
+      - name: Keep the service index (also after a partial or failed run)
+        if: always() && hashFiles('hio_index.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: hio_index.json
+          key: hio-index-${{ github.run_id }}-${{ github.run_attempt }}
       # a job that crashed, timed out or was cancelled must not keep the app locked
       - name: Release the run lock
         if: failure() || cancelled()
