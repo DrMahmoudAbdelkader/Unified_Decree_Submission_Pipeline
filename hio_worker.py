@@ -486,9 +486,12 @@ def one(site, family, apply, replace, index, other=False):
     log.append(f"bill period in app {start} to {end}; on site {' to '.join(period(site))}")
     if not apply: return result("MATCHED" if all(d["state"] == "ok" for d in diff) and period(site) == (start, end) else "CHECKED")
     wrong = [d for d in diff if d["state"] in ("extra", "qty")]
-    if wrong and not replace:
-        log.append("nothing changed: the invoice has other items or quantities (tick the delete option to replace them)")
-        return result("REVIEW")
+    if not replace:                  # without the delete option, never remove anything that would not be put back in full
+        short = [d for d in wrong if d["state"] == "qty" and d["site_qty"] < d["app_qty"]]
+        kept = [d for d in wrong if d not in short]
+        if short: log.append("lower quantity on the site, re-entered with the full quantity: " + ", ".join(str(d["code"] or d["name"]) for d in short))
+        if kept: log.append("LEFT ON THE INVOICE, check before submitting: " + ", ".join(f"{d['code']} {d['name']} (site {d['site_qty']:g}, app {d['app_qty'] or 0:g})" for d in kept))
+        wrong = short
     def reopen():
         if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]): raise RuntimeError("could not reopen the invoice")
     try:
