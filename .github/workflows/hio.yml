@@ -11,8 +11,8 @@ permissions:
   contents: read
 jobs:
   run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04          # has Google Chrome, used to print the claim papers
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,6 +27,11 @@ jobs:
           key: hio-index-${{ github.run_id }}
           restore-keys: hio-index-
       - run: pip install --disable-pip-version-check --quiet requests==2.32.3 beautifulsoup4==4.12.3 ddddocr==1.5.6 pillow==10.4.0 pymupdf==1.24.10
+      # the claim pages ask for 'Segoe UI', 'Tajawal', Arial: Linux has no Segoe UI, so install their second choice
+      - run: |
+          mkdir -p ~/.fonts
+          for w in Regular Bold ExtraBold; do curl -sSfL --retry 3 -o ~/.fonts/Tajawal-$w.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/tajawal/Tajawal-$w.ttf; done
+          fc-cache -f
       - run: python hio_worker.py
         env:
           HIO_INDEX_FILE: hio_index.json
