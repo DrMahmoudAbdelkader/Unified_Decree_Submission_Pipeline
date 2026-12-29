@@ -2,6 +2,8 @@
   sync  : where is each approval on the site (pending invoices / new decisions / not found)
   check : compare the app's unclaimed dispensing with the pending invoice, change nothing
   apply : add only what is missing, then compare again
+An item with no HIO code (not mapped, or a custom "other" line) is added through the portal's
+"other service" box (name, quantity, price) when the run was started with allow_other.
 The repository is public: never print patient data, codes or page text."""
 import base64, datetime as dt, io, os, re, sys, time
 from urllib.parse import urljoin
@@ -181,28 +183,58 @@ def number_(text):
     try: return float(str(text).replace(",", ""))
     except ValueError: return None
 
+def norm_name(text):
+    """one spelling for comparing item names typed by a person"""
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+def other_key(name, price):
+    return ("O", norm_name(name), round(float(price or 0), 2))
+
 def on_invoice(site):
-    """{(list, code): [quantity, price, name]} as the invoice shows them"""
+    """{key: [quantity, price, name]} as the invoice shows them.
+    key is (list, code); a line the site stores with code 0 is an 'other service' and is keyed (O, name, price)"""
     out = {}
     for kind, grid, qty, price in (("S", "grdextraservice", 4, 5), ("I", "grdExtraDrug", 5, 4)):
         for r in site.table(grid):
             if len(r) > max(qty, price) and r[2].isdigit():
-                row = out.setdefault((kind, int(r[2])), [0.0, number_(r[price]), r[3]])
+                p = number_(r[price])
+                key = other_key(r[3], p) if kind == "S" and int(r[2]) == 0 else (kind, int(r[2]))
+                row = out.setdefault(key, [0.0, p, r[3]])
                 row[0] += number_(r[qty]) or 0
     return out
 
-def plan(lines):
-    """{(list, code): {qty, price, name, category}} of the app's unclaimed dispensing"""
+def align(want, have):
+    """the site may shorten or re-space a typed name: treat the same price and a name that starts the same as one item"""
+    out = {}
+    for key, row in have.items():
+        if key[0] == "O" and key not in want:
+            near = [k for k in want if k[0] == "O" and k[2] == key[2] and len(min(k[1], key[1], key=len)) >= 4
+                    and (k[1].startswith(key[1]) or key[1].startswith(k[1]))]
+            if len(near) == 1: key = near[0]
+        if key in out: out[key][0] += row[0]
+        else: out[key] = list(row)
+    return out
+
+def plan(lines, other=False):
+    """{key: {qty, price, name, category}} of the app's unclaimed dispensing.
+    A line with no HIO code is an 'other service' (key O, name, price) when other is on, otherwise the approval is refused."""
     parts = {}
     for l in lines: parts[l["purchase_id"]] = parts.get(l["purchase_id"], 0) + 1
     want = {}
     for l in lines:
-        if not l["mapped"]: raise RuntimeError("an item has no HIO code")
+        if not l["mapped"]:
+            if not other: raise RuntimeError("an item has no HIO code: map it, or start the run with the 'other service' option")
+            name, qty, price = re.sub(r"\s+", " ", str(l.get("item_name") or "")).strip(), float(l["quantity"] or 0), round(float(l["unit_price"] or 0), 2)
+            if not name: raise RuntimeError("an unmapped line has no item name")
+            if qty <= 0 or price <= 0: raise RuntimeError("an unmapped line has no quantity or no unit price: the site needs both")
+            w = want.setdefault(other_key(name, price), {"qty": 0.0, "value": 0.0, "name": name, "category": None, "priced": True})
+            w["qty"] += qty; w["value"] += qty * price
+            continue
         key = ("S" if l["hio_list"].lower().startswith("serv") else "I", int(l["hio_code"]))
         w = want.setdefault(key, {"qty": 0.0, "value": 0.0, "name": l["hio_item_name"], "category": l["category"], "priced": True})
         w["qty"] += float(l["quantity"]); w["value"] += float(l["quantity"]) * float(l["unit_price"])
         if parts[l["purchase_id"]] > 1: w["priced"] = False      # one app line split into several codes
-    for w in want.values(): w["price"] = round(w["value"] / w["qty"], 3) if w["priced"] and w["qty"] else None
+    for key, w in want.items(): w["price"] = key[2] if key[0] == "O" else round(w["value"] / w["qty"], 3) if w["priced"] and w["qty"] else None
     return want
 
 def compare(want, site_items):
@@ -210,7 +242,7 @@ def compare(want, site_items):
     for key in sorted(set(want) | set(site_items)):
         a, b = want.get(key), site_items.get(key)
         state = "missing" if not b else "extra" if not a else "qty" if abs(a["qty"] - b[0]) > 1e-6 else "ok"
-        out.append({"list": key[0], "code": key[1], "name": a["name"] if a else b[2], "state": state,
+        out.append({"list": key[0], "code": 0 if key[0] == "O" else key[1], "name": a["name"] if a else b[2], "state": state,
                     "app_qty": a and a["qty"], "app_price": a and a["price"], "site_qty": b and b[0], "site_price": b and b[1]})
     return out
 
@@ -242,10 +274,17 @@ def set_period(site, start, end):
     site.post(button="btnExcute", txtStart=start, txtEnd=end)
     if period(site) != (start, end): raise RuntimeError("the site did not save the bill period: " + site.text("lbmsgExcute"))
 
-def delete_code(site, kind, code):
-    grid = "grdextraservice" if kind == "S" else "grdExtraDrug"
+def delete_code(site, kind, code, name="", price=None):
+    """delete every row of one code; an 'other service' (kind O, code 0) is found by name and price instead"""
+    grid = "grdExtraDrug" if kind == "I" else "grdextraservice"
+    def hit(r):
+        if len(r) < 6 or r[2] != str(code): return False
+        if kind != "O": return True
+        near = other_key(r[3], number_(r[5]))
+        want = other_key(name, price)
+        return near[2] == want[2] and (near[1] == want[1] or (len(min(near[1], want[1], key=len)) >= 4 and (near[1].startswith(want[1]) or want[1].startswith(near[1]))))
     for _ in range(20):
-        n = next((n for n, r in enumerate(site.table(grid)) if len(r) > 2 and r[2] == str(code)), None)
+        n = next((n for n, r in enumerate(site.table(grid)) if hit(r)), None)
         if n is None: return
         site.post(target=grid, arg=f"Delete${n}")
     raise RuntimeError(f"could not delete code {code}")
@@ -324,6 +363,14 @@ def add_drug(site, code, qty, price, category):
         extra["txtprice"] = f"{price:g}"
     site.post(button="btndrugsave", txtDrugID=str(code), txtDrugCount=f"{qty:g}", **extra)
 
+def add_other(site, name, qty, price):
+    """the portal's 'other service' box: needs the bill dates saved first, then name, count and price"""
+    if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise RuntimeError("the site's 'other service' box is not on the page")
+    site.post(button="btnOthersave", txtOtherserv=name, txtotherCount=f"{qty:g}", txtpriceOther=f"{price:g}")
+    if "تواريخ" in site.text("lbmsg"): raise RuntimeError("the site wants the bill period saved first")
+
+def label(key): return "other service" if key[0] == "O" else key[1]
+
 def add_missing(site, missing, want, index, reopen, log):
     """one item failing or raising a warning must not stop the others: reopen the approval for a clean form"""
     dirty = False
@@ -333,18 +380,39 @@ def add_missing(site, missing, want, index, reopen, log):
             run_row()                                  # heartbeat and cancel
             try:
                 if dirty: reopen(); dirty = False
-                if key in on_invoice(site): break
-                if key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index)
+                if key in align(want, on_invoice(site)): break
+                if key[0] == "O": add_other(site, w["name"], w["qty"], w["price"])
+                elif key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index)
                 else: add_drug(site, key[1], w["qty"], w["price"], w["category"])
                 if site.text("lbAlert"):
-                    log.append(f"site warning for {key[1]}: {site.text('lbAlert')}")
+                    log.append(f"site warning for {label(key)}: {site.text('lbAlert')}")
                     dirty = True
-                if key in on_invoice(site): break
+                if key in align(want, on_invoice(site)): break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
             except (Cancelled, SessionLost): raise
             except Exception as e: error = f"{type(e).__name__}: {e}"
             dirty = True
-        else: log.append(f"NOT ADDED {key[1]} {w['name']}: {error}")
+        else: log.append(f"NOT ADDED {label(key)} {w['name']}: {error}")
+
+# ------------------------------------------------------------------ app data
+def load_lines(approval_id, other):
+    """unclaimed dispensing lines of one approval. With other on, lines that have no HIO code are completed from
+    v_hio_details (the item's name, and any such line the lines view leaves out), so they can go in as 'other service'."""
+    rows = db("GET", "v_hio_lines", params={"approval_id": "eq." + approval_id, "order": "purchase_id,hio_code", "limit": "1000"})
+    if not other: return rows
+    det = [d for d in db("GET", "v_hio_details", params={"approval_id": "eq." + approval_id, "select": "purchase_id,service_date,item_name,quantity,unit_price,mapped", "order": "purchase_id", "limit": "1000"}) if not d["mapped"]]
+    base = rows[0] if rows else (db("GET", "v_hio_approvals", params={"approval_id": "eq." + approval_id}) or [None])[0]
+    if base is None: return rows
+    name = {d["purchase_id"]: d["item_name"] for d in det}
+    for r in rows:
+        if not r["mapped"] and not r.get("item_name"): r["item_name"] = name.get(r["purchase_id"])
+    have = {r["purchase_id"] for r in rows if not r["mapped"]}
+    for d in det:
+        if d["purchase_id"] not in have:
+            rows.append({"approval_id": approval_id, "approval_number": base["approval_number"], "issue_date": base["issue_date"], "purchase_id": d["purchase_id"],
+                         "service_date": d["service_date"], "item_name": d["item_name"], "quantity": d["quantity"], "unit_price": d["unit_price"],
+                         "mapped": False, "hio_list": None, "hio_code": None, "hio_item_name": None, "category": None})
+    return rows
 
 # ------------------------------------------------------------------ modes
 def sync(site, approvals):
@@ -359,15 +427,15 @@ def sync(site, approvals):
         state = "PENDING" if hit else "NEW" if any(number in r for r in new) else "NOT_FOUND"
         job_row(approval_id, site_state=state, invoice_no=(hit[-1] or None) if hit else None)
 
-def one(site, approval_id, lines, apply, replace, index):
+def one(site, approval_id, lines, apply, replace, index, other=False):
     """returns the job fields for one approval"""
     start, end, lines = bill_plan(approval_id, lines)
-    want, log = plan(lines), []
+    want, log = plan(lines, other), []
     if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]):
         return {"status": "NOT_PENDING", "log": ["not in pending invoices: a new decision must be accepted on the site first"]}
     inv = invoice_no(site)
     if not inv: return {"status": "NOT_PENDING", "site_state": "PENDING", "log": ["the site shows no invoice for this approval"]}
-    diff = compare(want, on_invoice(site))
+    diff = compare(want, align(want, on_invoice(site)))
     result = lambda status: {"status": status, "site_state": "PENDING", "invoice_no": inv, "diff": diff, "log": log}
     log.append(f"bill period in app {start} to {end}; on site {' to '.join(period(site))}")
     if not apply: return result("MATCHED" if all(d["state"] == "ok" for d in diff) and period(site) == (start, end) else "CHECKED")
@@ -379,11 +447,13 @@ def one(site, approval_id, lines, apply, replace, index):
         if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]): raise RuntimeError("could not reopen the invoice")
     try:
         set_period(site, start, end)
-        for d in wrong: run_row(); delete_code(site, d["list"], d["code"])
-        have = on_invoice(site)
+        for d in wrong:
+            run_row()
+            delete_code(site, d["list"], d["code"], d["name"], d["site_price"] if d["site_price"] is not None else d["app_price"])
+        have = align(want, on_invoice(site))
         add_missing(site, [k for k in want if k not in have], want, index, reopen, log)
         reopen()
-        diff = compare(want, on_invoice(site))         # trust only what the invoice shows now
+        diff = compare(want, align(want, on_invoice(site)))   # trust only what the invoice shows now
     except (Cancelled, SessionLost): raise
     except Exception as e:
         log.append(f"{type(e).__name__}: {e}")
@@ -407,7 +477,7 @@ def main():
         run_row(status="RUNNING")
         approvals, lines = {}, {}
         for approval_id in ids:                        # read the app before touching the site
-            rows = db("GET", "v_hio_lines", params={"approval_id": "eq." + approval_id, "order": "purchase_id,hio_code", "limit": "1000"}) if mode != "sync" else \
+            rows = load_lines(approval_id, bool(run.get("allow_other"))) if mode != "sync" else \
                    db("GET", "v_hio_approvals", params={"approval_id": "eq." + approval_id})
             if rows: approvals[approval_id], lines[approval_id] = rows[0], rows
         if not approvals: raise RuntimeError("no unclaimed dispensing on the chosen approvals")
@@ -422,7 +492,7 @@ def main():
             for done, approval_id in enumerate(approvals, 1):
                 run_row()
                 for retry in (True, False):
-                    try: fields = one(site, approval_id, lines[approval_id], mode == "apply", run["allow_extra"], index)
+                    try: fields = one(site, approval_id, lines[approval_id], mode == "apply", run["allow_extra"], index, bool(run.get("allow_other")))
                     except SessionLost:
                         if retry: login(); continue
                         fields = {"status": "FAILED", "log": ["the site session was lost twice"]}
