@@ -19,6 +19,14 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 CAPTCHA_DIGITS, LOGIN_ATTEMPTS = 5, 3       # 2 by OCR, then 1 typed by you; low to avoid locking the account
 _ocr = None
 
+class Refused(RuntimeError):
+    """a refusal with a fixed reason code: the code is safe for the public Actions log, the text goes to the app only"""
+    def __init__(s, code, text): super().__init__(f"[{code}] {text}"); s.code = code
+
+def reason(e):
+    """short, safe name of what went wrong (never page content, names or numbers)"""
+    return getattr(e, "code", None) or type(e).__name__
+
 class Cancelled(Exception): pass
 class SessionLost(Exception): pass
 
@@ -104,7 +112,7 @@ def ask_app(img_bytes):
         if answer:
             run_row(status="RUNNING", captcha_image=None, captcha_answer=None)
             return answer
-    raise RuntimeError("the OCR could not read the CAPTCHA and nobody typed it within 4 minutes")
+    raise Refused("CAPTCHA_NOT_ANSWERED", "the OCR could not read the CAPTCHA and nobody typed it within 4 minutes")
 
 class Site:
     def __init__(s):
@@ -143,7 +151,7 @@ class Site:
             time.sleep(0.5)
         hint = " | a secret starts or ends with a space" if user != user.strip() or password != password.strip() else ""
         trace("LOGIN failed after configured attempts")
-        raise RuntimeError(f"login failed after {LOGIN_ATTEMPTS} attempts. Site said: {'; '.join(said)}{hint}")
+        raise Refused("LOGIN_FAILED", f"login failed after {LOGIN_ATTEMPTS} attempts. Site said: {'; '.join(said)}{hint}")
 
     # ------------------------------------------------------------ pages
     def _take(s, r):
@@ -160,8 +168,8 @@ class Site:
         failure = re.match(r"^\s*0\|error\|(\d+)\|", body)
         if failure:
             trace(f"PORTAL ERROR: ASP.NET postback returned error {failure.group(1)} (HTTP itself was {r.status_code})")
-            raise RuntimeError(
-                f"HIO ASP.NET postback failed (server error {failure.group(1)}); "
+            raise Refused(
+                "PORTAL_POSTBACK_ERROR", f"HIO ASP.NET postback failed (server error {failure.group(1)}); "
                 "the current form was preserved. Reopen the invoice and retry the step."
             )
         # A successful partial UpdatePanel response is not a whole HTML page.
@@ -170,7 +178,7 @@ class Site:
         soup = make_soup(body)
         if not soup.find("form") and not soup.find(id=re.compile(r"grd|UpdatePanel", re.I)):
             trace("PORTAL ERROR: response was neither a full form nor a recognized page fragment")
-            raise RuntimeError("HIO returned an unexpected non-page response; current form was preserved")
+            raise Refused("PORTAL_NOT_A_PAGE", "HIO returned an unexpected non-page response; current form was preserved")
         s.url, s.page = r.url, soup
     def get(s, path):
         mark_step(f"portal GET {path}")
@@ -189,7 +197,7 @@ class Site:
         d["__EVENTTARGET"], d["__EVENTARGUMENT"] = (target if target.startswith("ctl00") else C + target) if target else "", arg
         if button:
             b = s.page.select_one(f'[name="{C + button}"]')
-            if not b: raise RuntimeError(f"button {button} is not on the page")
+            if not b: raise Refused("PORTAL_BUTTON_MISSING", f"button {button} is not on the page")
             d[C + button] = b.get("value", "")
         s._take(s.h.post(s.url, data=d, files=files, timeout=600, headers={"Referer": s.url, "Origin": ORIGIN}))
         trace(f"PORTAL POST complete action={action}")
@@ -224,7 +232,7 @@ def open_pending(site, number, issue_date):
         if base_number(number) in row:
             site.post(target="grddecision", arg=f"Select${n}")
             if base_number(number) != number and not any(number in r for r in site.table("grdRenewed")):
-                raise RuntimeError("this extension is not listed under its base approval")
+                raise Refused("EXTENSION_NOT_LISTED", "this extension is not listed under its base approval")
             trace("INVOICE opened from pending list")
             return True
     trace("INVOICE not found in pending list")
@@ -277,10 +285,10 @@ def plan(lines, other=False):
     want = {}
     for l in lines:
         if not l["mapped"]:
-            if not other: raise RuntimeError("an item has no HIO code: map it, or start the run with the 'other service' option")
+            if not other: raise Refused("UNMAPPED_ITEM", "an item has no HIO code: map it, or start the run with the 'other service' option")
             name, qty, price = re.sub(r"\s+", " ", str(l.get("item_name") or "")).strip(), float(l["quantity"] or 0), round(float(l["unit_price"] or 0), 2)
-            if not name: raise RuntimeError("an unmapped line has no item name")
-            if qty <= 0 or price <= 0: raise RuntimeError("an unmapped line has no quantity or no unit price: the site needs both")
+            if not name: raise Refused("UNMAPPED_NO_NAME", "an unmapped line has no item name")
+            if qty <= 0 or price <= 0: raise Refused("UNMAPPED_NO_QTY_OR_PRICE", "an unmapped line has no quantity or no unit price: the site needs both")
             w = want.setdefault(other_key(name, price), {"qty": 0.0, "value": 0.0, "name": name, "category": None, "priced": True})
             w["qty"] += qty; w["value"] += qty * price
             continue
@@ -310,10 +318,10 @@ def bill_plan(approval_id, lines):
         stays = db("GET", "purchases", params={"approval_id": "eq." + approval_id, "stay_to": "not.is.null", "claim_id": "is.null", "select": "stay_to"})
         if stays: kind, start, end = "in", lines[0]["issue_date"][:10], max(s["stay_to"][:10] for s in stays)
         elif len(days) == 1: kind, start, end = "out", days[0], days[0]
-        else: raise RuntimeError("several dispensing dates and no bill period: open the approval in the app and choose it")
+        else: raise Refused("NO_BILL_PERIOD", "several dispensing dates and no bill period: open the approval in the app and choose it")
     chosen = [l for l in lines if start <= (l["service_date"] or "")[:10] <= end]
-    if not chosen: raise RuntimeError("no dispensing inside the chosen bill period")
-    if kind == "in" and len(chosen) != len(lines): raise RuntimeError("inpatient: some dispensing is outside the stay period")
+    if not chosen: raise Refused("NO_LINES_IN_PERIOD", "no dispensing inside the chosen bill period")
+    if kind == "in" and len(chosen) != len(lines): raise Refused("OUTSIDE_STAY_PERIOD", "inpatient: some dispensing is outside the stay period")
     return start, end, chosen
 
 def period(site):
@@ -326,10 +334,10 @@ def set_period(site, start, end):
         trace("BILL PERIOD already correct")
         return
     button = site.page.select_one(f'[name="{C}btnExcute"]')
-    if not button or button.has_attr("disabled"): raise RuntimeError("the site does not allow changing the bill period now")
+    if not button or button.has_attr("disabled"): raise Refused("PERIOD_LOCKED", "the site does not allow changing the bill period now")
     site.post(target="txtEnd", txtStart=start, txtEnd=end)
     site.post(button="btnExcute", txtStart=start, txtEnd=end)
-    if period(site) != (start, end): raise RuntimeError("the site did not save the bill period: " + site.text("lbmsgExcute"))
+    if period(site) != (start, end): raise Refused("PERIOD_NOT_SAVED", "the site did not save the bill period: " + site.text("lbmsgExcute"))
     trace("BILL PERIOD saved and verified")
 
 def delete_code(site, kind, code, name="", price=None):
@@ -345,7 +353,7 @@ def delete_code(site, kind, code, name="", price=None):
         n = next((n for n, r in enumerate(site.table(grid)) if hit(r)), None)
         if n is None: return
         site.post(target=grid, arg=f"Delete${n}")
-    raise RuntimeError(f"could not delete code {code}")
+    raise Refused("DELETE_FAILED", f"could not delete code {code}")
 
 def make_pdf(parts):
     """merge the PDFs; the site rejects 1MB and more, so re-render in grey until it fits"""
@@ -360,7 +368,7 @@ def make_pdf(parts):
             new = small.new_page(width=page.rect.width, height=page.rect.height)
             new.insert_image(new.rect, stream=page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY).tobytes("jpg", jpg_quality=quality))
         data = small.tobytes(garbage=4, deflate=True)
-    if len(data) >= 1_000_000: raise RuntimeError(f"the PDF is still {len(data) // 1024} KB after compression")
+    if len(data) >= 1_000_000: raise Refused("PDF_TOO_BIG", f"the PDF is still {len(data) // 1024} KB after compression")
     return data
 
 def stored_pdfs(folder):
@@ -386,7 +394,7 @@ def attach(site, folders, log):
     pdf = make_pdf(parts)
     trace(f"ATTACHMENT upload begin bytes={len(pdf)} document_type=7")
     site.post(button="btnUpload", files={C + "FileUpload1": ("attachment.pdf", pdf, "application/pdf")}, drpDocType="7")
-    if not site.table("grdDoc"): raise RuntimeError("the site did not keep the attachment: " + site.text("lbmsg_doc"))
+    if not site.table("grdDoc"): raise Refused("ATTACH_NOT_KEPT", "the site did not keep the attachment: " + site.text("lbmsg_doc"))
     trace("ATTACHMENT upload verified in portal grid")
     log.append(f"attached {len(pdf) // 1024} KB PDF")
     return True
@@ -418,7 +426,7 @@ def add_service(site, code, qty, price, index):
             for c in list(site.options("drpClassification")):
                 site.pick("drpClassification", c)
                 index.update({v: (m, c) for v in site.options("drpservice")})
-    if str(code) not in index: raise RuntimeError(f"service {code} is not offered by the site")
+    if str(code) not in index: raise Refused("SERVICE_NOT_OFFERED", f"service {code} is not offered by the site")
     m, c = index[str(code)]
     site.pick("radMasterClass", m); site.pick("drpClassification", c); site.pick("drpservice", str(code))
     box = site.page.select_one(f'[name="{C}txtservicePrice"]')   # editable only when the site has no fixed price
@@ -442,20 +450,20 @@ def add_drug(site, code, qty, price, category):
                 site.pick("drpSubDrugCLass", value)
                 if choose(): return True
         return False
-    if not find(): raise RuntimeError(f"drug {code} was not found on the site")
+    if not find(): raise Refused("DRUG_NOT_FOUND", f"drug {code} was not found on the site")
     box = site.page.select_one(f'[name="{C}txtprice"]')
     check_price("I", code, str(code), price, box)
     extra = {}
     if box and not box.has_attr("disabled"):          # the site has no fixed price for it
-        if not price: raise RuntimeError(f"drug {code}: the app has no single unit price for it")
+        if not price: raise Refused("DRUG_NO_SINGLE_PRICE", f"drug {code}: the app has no single unit price for it")
         extra["txtprice"] = f"{price:g}"
     site.post(button="btndrugsave", txtDrugID=str(code), txtDrugCount=f"{qty:g}", **extra)
 
 def add_other(site, name, qty, price):
     """the portal's 'other service' box: needs the bill dates saved first, then name, count and price"""
-    if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise RuntimeError("the site's 'other service' box is not on the page")
+    if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise Refused("OTHER_BOX_MISSING", "the site's 'other service' box is not on the page")
     site.post(button="btnOthersave", txtOtherserv=name, txtotherCount=f"{qty:g}", txtpriceOther=f"{price:g}")
-    if "تواريخ" in site.text("lbmsg"): raise RuntimeError("the site wants the bill period saved first")
+    if "تواريخ" in site.text("lbmsg"): raise Refused("OTHER_NEEDS_PERIOD", "the site wants the bill period saved first")
 
 def label(key): return "other service" if key[0] == "O" else key[1]
 
@@ -490,7 +498,7 @@ def add_missing(site, missing, want, index, reopen, log):
                 log.append(f"PRICE CONFLICT {label(key)} {w['name']}: {e}"); dirty = True; break
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
-                trace(f"ITEM exception type={key[0]} exception={type(e).__name__}")
+                trace(f"ITEM exception type={key[0]} reason={reason(e)}")
             dirty = True
         else:
             trace(f"ITEM failed after retries type={key[0]}")
@@ -531,7 +539,7 @@ def sync(site, approvals):
     first, last = (min(days) - dt.timedelta(days=90)).isoformat(), dt.date.today().isoformat()
     pending = search(site, "PenndingInvoiceAtProvider.aspx", first, last); run_row()
     new = search(site, "RequestByProviderId.aspx", first, last)
-    if site.page.select_one(f'#{I}grddecision a[href*="Page$"]'): raise RuntimeError("the new-decisions list has pages: not handled")
+    if site.page.select_one(f'#{I}grddecision a[href*="Page$"]'): raise Refused("DECISIONS_LIST_PAGED", "the new-decisions list has pages: not handled")
     for approval_id, a in approvals.items():
         number = base_number(a["approval_number"])
         hit = next((r for r in pending if number in r), None)
@@ -546,7 +554,7 @@ def one(site, family, apply, replace, index, other=False):
     bills = []
     for member, rows in family:
         try: bills.append((member, *bill_plan(member, rows)))
-        except RuntimeError as e: raise RuntimeError(f"{rows[0]['approval_number']}: {e}")
+        except RuntimeError as e: e.args = (f"{rows[0]['approval_number']}: {e}",); raise
     start, end = min(b[1] for b in bills), max(b[2] for b in bills)
     lines = [l for b in bills for l in b[3]]
     extensions = [rows[0]["approval_number"].strip() for _, rows in family if base_number(rows[0]["approval_number"]) != rows[0]["approval_number"].strip()]
@@ -558,7 +566,7 @@ def one(site, family, apply, replace, index, other=False):
         return {"status": "NOT_PENDING", "log": ["not in pending invoices: a new decision must be accepted on the site first"]}
     mark_step("validate extensions on invoice")
     unlisted = [n for n in extensions if not any(n in r for r in site.table("grdRenewed"))]
-    if unlisted: raise RuntimeError("extension not listed under its original approval: " + ", ".join(unlisted))
+    if unlisted: raise Refused("EXTENSION_NOT_LISTED", "extension not listed under its original approval: " + ", ".join(unlisted))
     mark_step("read invoice number and current rows")
     inv = invoice_no(site)
     if not inv: return {"status": "NOT_PENDING", "site_state": "PENDING", "log": ["the site shows no invoice for this approval"]}
@@ -578,7 +586,7 @@ def one(site, family, apply, replace, index, other=False):
         if kept: log.append("LEFT ON THE INVOICE, check before submitting: " + ", ".join(f"{d['code']} {d['name']} (site {d['site_qty']:g}, app {d['app_qty'] or 0:g})" for d in kept))
         wrong = short
     def reopen():
-        if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]): raise RuntimeError("could not reopen the invoice")
+        if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]): raise Refused("INVOICE_NOT_REOPENED", "could not reopen the invoice")
     try:
         mark_step("save/verify invoice billing period")
         set_period(site, start, end)
@@ -597,14 +605,14 @@ def one(site, family, apply, replace, index, other=False):
         trace(f"INVOICE final comparison complete lines={len(diff)} non_ok={sum(d['state'] != 'ok' for d in diff)}")
     except (Cancelled, SessionLost): raise
     except Exception as e:
-        trace(f"APPROVAL failed during invoice edit: exception={type(e).__name__}")
+        trace(f"APPROVAL failed during invoice edit: reason={reason(e)}")
         log.append(f"{type(e).__name__}: {e}")
         return result("FAILED")
     mark_step("attach/verify bill PDFs")
     try: attached = attach(site, [f"{b[0]}/{b[1]}" for b in bills], log)   # even if an item failed
     except (Cancelled, SessionLost): raise
     except Exception as e:
-        trace(f"APPROVAL attachment failed: exception={type(e).__name__}")
+        trace(f"APPROVAL attachment failed: reason={reason(e)}")
         log.append(f"attachment failed: {type(e).__name__}: {e}")
         attached = None
     ok = sum(d["state"] == "ok" for d in diff)
@@ -625,7 +633,7 @@ def main():
             rows = load_lines(approval_id, bool(run.get("allow_other"))) if mode != "sync" else \
                    db("GET", "v_hio_approvals", params={"approval_id": "eq." + approval_id})
             if rows: approvals[approval_id], lines[approval_id] = rows[0], rows
-        if not approvals: raise RuntimeError("no unclaimed dispensing on the chosen approvals")
+        if not approvals: raise Refused("NO_UNCLAIMED_LINES", "no unclaimed dispensing on the chosen approvals")
         site = Site()
         login = lambda: site.login(os.environ["HIO_USER"].strip("\r\n"), os.environ["HIO_PASSWORD"].strip("\r\n"))
         stage = "logging in to the HIO site"
@@ -653,7 +661,7 @@ def main():
                         fields = {"status": "FAILED", "log": ["the site session was lost twice"]}
                     except Cancelled: raise
                     except Exception as e:
-                        trace(f"APPROVAL FAILED at step={CURRENT_STEP} exception={type(e).__name__}")
+                        trace(f"APPROVAL FAILED at step={CURRENT_STEP} reason={reason(e)}")
                         fields = {"status": "FAILED", "log": [f"{type(e).__name__}: {e}"]}
                     break
                 if fields.get("status") in ("FAILED", "PARTIAL", "ATTACH_FAILED", "NOT_PENDING"):
@@ -679,13 +687,13 @@ def main():
     except Cancelled:
         run_row(status="CANCELLED", captcha_image=None); print("cancelled")
     except Exception as e:
-        trace(f"RUN failed stage={stage} exception={type(e).__name__}")
+        trace(f"RUN failed stage={stage} reason={reason(e)}")
         run_row(status="FAILED", message=f"{stage}: {type(e).__name__}: {e}", captcha_image=None)
         # public log: our own fixed texts or an HTTP status, never URLs or page content
         code = getattr(getattr(e, "response", None), "status_code", None)
-        safe = str(e).split(" Site said:")[0] if type(e) is RuntimeError else f"HTTP {code}" if code else "details are in the app"
+        safe = f"reason {e.code}" if isinstance(e, Refused) else str(e).split(" Site said:")[0] if type(e) is RuntimeError else f"HTTP {code}" if code else "details are in the app"
         sys.exit(f"failed while {stage}: {type(e).__name__}: {safe}")
 
 if __name__ == "__main__":
     try: main()
-    except Exception as e: sys.exit("error: " + type(e).__name__)   # public log: type only
+    except Exception as e: sys.exit("error: " + reason(e))   # public log: a fixed reason code or the error type only
