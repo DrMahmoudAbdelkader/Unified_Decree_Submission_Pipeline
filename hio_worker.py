@@ -283,9 +283,13 @@ def plan(lines, other=False):
     parts = {}
     for l in lines: parts[l["purchase_id"]] = parts.get(l["purchase_id"], 0) + 1
     want = {}
+    if not other and any(not l["mapped"] for l in lines):
+        un = [l for l in lines if not l["mapped"]]
+        raise Refused("UNMAPPED_ITEM", f"{len(un)} line(s) have no HIO code and this run's 'other service' option is OFF (allow_other=false in the run record). "
+                      + "; ".join(f"{str(l.get('item_name') or '(no name)')[:40]} x{l.get('quantity')} @{l.get('unit_price')} [item {l.get('service_item_id')}, list {l.get('hio_list')}, code {l.get('hio_code')}]" for l in un[:8])
+                      + (" ..." if len(un) > 8 else "") + ". Map them in the app, or tick the option: if it was ticked, the edge function 'hio' or the allow_other column is not updated.")
     for l in lines:
         if not l["mapped"]:
-            if not other: raise Refused("UNMAPPED_ITEM", "an item has no HIO code: map it, or start the run with the 'other service' option")
             name, qty, price = re.sub(r"\s+", " ", str(l.get("item_name") or "")).strip(), float(l["quantity"] or 0), round(float(l["unit_price"] or 0), 2)
             if not name: raise Refused("UNMAPPED_NO_NAME", "an unmapped line has no item name")
             if qty <= 0 or price <= 0: raise Refused("UNMAPPED_NO_QTY_OR_PRICE", "an unmapped line has no quantity or no unit price: the site needs both")
@@ -337,6 +341,7 @@ def set_period(site, start, end):
     if not button or button.has_attr("disabled"): raise Refused("PERIOD_LOCKED", "the site does not allow changing the bill period now")
     site.post(target="txtEnd", txtStart=start, txtEnd=end)
     site.post(button="btnExcute", txtStart=start, txtEnd=end)
+    trace(f"BILL PERIOD portal said {portal_msg(site, 'lbmsgExcute')}")
     if period(site) != (start, end): raise Refused("PERIOD_NOT_SAVED", "the site did not save the bill period: " + site.text("lbmsgExcute"))
     trace("BILL PERIOD saved and verified")
 
@@ -416,6 +421,7 @@ def record_price(kind, code, name, app_price, site_price):
 
 def check_price(kind, code, name, price, box):
     fixed = number_(box.get("value")) if box and box.get("value") else 0
+    trace(f"PRICE check type={kind} site_fixed_price={'yes' if fixed else 'no'} app_price={'yes' if price else 'no'} differs={'yes' if price and fixed and abs(fixed - price) > 0.01 else 'no'}")
     if price and fixed and abs(fixed - price) > 0.01 and not record_price(kind, code, name, price, fixed):
         raise PriceConflict(f"the site enforces {fixed:g} but the purchasing says {price:g}: review it under price conflicts")
 
@@ -463,7 +469,16 @@ def add_other(site, name, qty, price):
     """the portal's 'other service' box: needs the bill dates saved first, then name, count and price"""
     if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise Refused("OTHER_BOX_MISSING", "the site's 'other service' box is not on the page")
     site.post(button="btnOthersave", txtOtherserv=name, txtotherCount=f"{qty:g}", txtpriceOther=f"{price:g}")
+    trace(f"OTHER SERVICE posted; portal said {portal_msg(site)}")
     if "تواريخ" in site.text("lbmsg"): raise Refused("OTHER_NEEDS_PERIOD", "the site wants the bill period saved first")
+
+KNOWN_MSG = (("تم الاضافة", "ADDED"), ("تواريخ", "DATES_FIRST"), ("تم الحفظ", "SAVED"), ("تم الحذف", "DELETED"))
+def portal_msg(site, *ids):
+    """what the portal said after a step, as a fixed code: never the page text itself (the repository is public)"""
+    for i in ids or ("lbmsg",):
+        t = site.text(i)
+        if t: return next((c for k, c in KNOWN_MSG if k in t), f"OTHER({len(t)} chars)")
+    return "NONE"
 
 def label(key): return "other service" if key[0] == "O" else key[1]
 
@@ -491,7 +506,7 @@ def add_missing(site, missing, want, index, reopen, log):
                     trace(f"ITEM added and verified type={key[0]}")
                     break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
-                trace(f"ITEM not verified after portal postback type={key[0]}")
+                trace(f"ITEM not verified after portal postback type={key[0]} portal_said={portal_msg(site, 'lbmsgDrug' if key[0] == 'I' else 'lbmsg')} warning={'yes' if site.text('lbAlert') else 'no'}")
             except (Cancelled, SessionLost): raise
             except PriceConflict as e:
                 trace(f"ITEM blocked by price conflict type={key[0]}")
@@ -559,7 +574,9 @@ def one(site, family, apply, replace, index, other=False):
     lines = [l for b in bills for l in b[3]]
     extensions = [rows[0]["approval_number"].strip() for _, rows in family if base_number(rows[0]["approval_number"]) != rows[0]["approval_number"].strip()]
     mark_step("build expected invoice lines")
-    want, log = plan(lines, other), []
+    log = [f"run options: other service {'ON' if other else 'OFF'}, delete {'ON' if replace else 'OFF'}, mode {'apply' if apply else 'check'}"]
+    want = plan(lines, other)
+    trace(f"PLAN expected invoice rows={len(want)} services={sum(k[0] == 'S' for k in want)} drugs={sum(k[0] == 'I' for k in want)} other_service={sum(k[0] == 'O' for k in want)} family={len(family)}")
     if len(family) > 1: log.append("billed together on the original approval: " + ", ".join(rows[0]["approval_number"] for _, rows in family))
     mark_step("find/open approval in pending-invoice list")
     if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]):
@@ -572,6 +589,7 @@ def one(site, family, apply, replace, index, other=False):
     if not inv: return {"status": "NOT_PENDING", "site_state": "PENDING", "log": ["the site shows no invoice for this approval"]}
     mark_step("compare expected lines with portal invoice")
     diff = compare(want, align(want, on_invoice(site)))
+    trace("DIFF " + " ".join(f"{k}={sum(d['state'] == k for d in diff)}" for k in ("ok", "missing", "qty", "extra")))
     for d in diff:                                      # lines already on the invoice at another price
         if d["state"] == "ok" and d["list"] != "O" and d["app_price"] and d["site_price"] and abs(d["app_price"] - d["site_price"]) > 0.01:
             if not record_price(d["list"], d["code"], d["name"], d["app_price"], d["site_price"]): log.append(f"PRICE CONFLICT {d['code']} {d['name']}: site {d['site_price']:g}, purchasing {d['app_price']:g}")
@@ -626,13 +644,18 @@ def main():
     stage = "reading the app data"
     try:
         mode, ids = run["mode"], run["ids"]
-        trace(f"RUN begin mode={mode} approvals={len(ids)}")
+        trace(f"RUN begin mode={mode} approvals={len(ids)} allow_extra={bool(run.get('allow_extra'))} allow_other={bool(run.get('allow_other'))} "
+              f"allow_other_column={'present' if 'allow_other' in run else 'MISSING'}")
         run_row(status="RUNNING")
         approvals, lines = {}, {}
         for approval_id in ids:                        # read the app before touching the site
             rows = load_lines(approval_id, bool(run.get("allow_other"))) if mode != "sync" else \
                    db("GET", "v_hio_approvals", params={"approval_id": "eq." + approval_id})
             if rows: approvals[approval_id], lines[approval_id] = rows[0], rows
+            if mode != "sync":
+                un = [r for r in rows if not r.get("mapped")]
+                trace(f"LINES loaded n={len(rows)} mapped={len(rows) - len(un)} unmapped={len(un)} unmapped_named={sum(bool(str(r.get('item_name') or '').strip()) for r in un)} "
+                      f"unmapped_priced={sum(float(r.get('unit_price') or 0) > 0 and float(r.get('quantity') or 0) > 0 for r in un)} dates={len({str(r.get('service_date'))[:10] for r in rows})}")
         if not approvals: raise Refused("NO_UNCLAIMED_LINES", "no unclaimed dispensing on the chosen approvals")
         site = Site()
         login = lambda: site.login(os.environ["HIO_USER"].strip("\r\n"), os.environ["HIO_PASSWORD"].strip("\r\n"))
