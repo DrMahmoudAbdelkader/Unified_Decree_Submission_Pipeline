@@ -154,27 +154,28 @@ class OneApproval(unittest.TestCase):
         self.addCleanup(lambda: [x.stop() for x in self.p])
 
     def test_check_shows_the_other_items_as_missing_and_changes_nothing(self):
-        r = H.one(self.s, "ap", self.lines, False, False, {}, other=True)
+        r = H.one(self.s, [("ap", self.lines)], False, False, {}, other=True)
         self.assertEqual(r["status"], "CHECKED"); self.assertEqual([d["state"] for d in r["diff"] if d["list"] == "O"], ["missing", "missing"])
         self.assertEqual(len(self.s.services), 1)
 
     def test_apply_submits_them_and_ends_with_a_matching_invoice(self):
-        r = H.one(self.s, "ap", self.lines, True, False, {}, other=True)
+        r = H.one(self.s, [("ap", self.lines)], True, False, {}, other=True)
         self.assertEqual(r["status"], "ITEMS_ADDED"); self.assertTrue(all(d["state"] == "ok" for d in r["diff"]))
         self.assertEqual(len(self.s.services), 3)
 
     def test_without_the_option_an_unmapped_line_is_refused(self):
-        with self.assertRaises(RuntimeError): H.one(self.s, "ap", self.lines, True, False, {}, other=False)
+        with self.assertRaises(RuntimeError): H.one(self.s, [("ap", self.lines)], True, False, {}, other=False)
         self.assertEqual(len(self.s.services), 1)
 
     def test_apply_never_deletes_without_the_delete_option(self):
         self.s.services.append([0, "Old manual", 1, 9]); self.s._render()
-        r = H.one(self.s, "ap", self.lines, True, False, {}, other=True)
-        self.assertEqual(r["status"], "REVIEW"); self.assertEqual(len(self.s.services), 2)
+        r = H.one(self.s, [("ap", self.lines)], True, False, {}, other=True)
+        self.assertEqual(r["status"], "PARTIAL"); self.assertIn("Old manual", [x[1] for x in self.s.services])      # the stray row is left and reported, never deleted
+        self.assertTrue(any("LEFT ON THE INVOICE" in x for x in r["log"]))
 
     def test_replace_option_removes_a_wrong_quantity_and_adds_the_right_one(self):
         self.s.services.append([0, "Cap", 9, 5]); self.s._render()
-        r = H.one(self.s, "ap", self.lines, True, True, {}, other=True)
+        r = H.one(self.s, [("ap", self.lines)], True, True, {}, other=True)
         self.assertEqual(r["status"], "ITEMS_ADDED"); self.assertEqual(sorted(x[2] for x in self.s.services if x[1] == "Cap"), [2.0])
 
 
@@ -201,6 +202,58 @@ class Loading(unittest.TestCase):
         det = [{"purchase_id": 3, "item_name": "Bag", "mapped": False, "quantity": 2, "unit_price": 3, "service_date": "2026-12-01"}]
         with mock.patch.object(H, "db", self.fake_db([], det, [{"approval_number": "A9", "issue_date": "2026-12-01"}])): got = H.load_lines("a", True)
         self.assertEqual((got[0]["approval_number"], got[0]["mapped"]), ("A9", False))
+
+
+class WholeRun(unittest.TestCase):
+    """main() from the queued run to the job rows, with the database and the portal replaced"""
+    def go(self, lines, other, mode="apply", approvals=None):
+        tables = {"hio_run": [{"id": 1, "status": "QUEUED", "mode": mode, "ids": ["ap"], "allow_extra": False, "allow_other": other, "done": 0}], "jobs": {}}
+        def fake_db(method, path, **kw):
+            if path == "hio_run" and method == "GET": return [dict(tables["hio_run"][0])]
+            if path == "hio_run": tables["hio_run"][0].update(kw["json"]); return None
+            if path == "hio_jobs": tables["jobs"][kw["json"]["approval_id"]] = kw["json"]; return None
+            if path == "v_hio_lines": return [dict(l) for l in lines]
+            if path == "v_hio_approvals":
+                return [{"approval_id": "ap", "approval_number": "A1", "issue_date": "2026-12-01"}] if "approval_number" in kw["params"] else [{"approval_id": "ap", "approval_number": "A1", "issue_date": "2026-12-01"}]
+            if path == "v_hio_details": return [{"purchase_id": l["purchase_id"], "service_date": l["service_date"], "item_name": l["item_name"], "quantity": l["quantity"], "unit_price": l["unit_price"], "mapped": l["mapped"]} for l in lines]
+            if path == "hio_plan": return []
+            if path == "purchases": return []
+            raise AssertionError("unexpected db call " + path)
+        portal = FakePortal(); portal.services = [[12, "ECG", 1, 80]]; portal._render()
+        patches = [mock.patch.object(H, "db", fake_db), mock.patch.object(H, "Site", lambda: portal), mock.patch.object(H.Site, "login", lambda *a: None, create=True),
+                   mock.patch.object(H, "open_pending", lambda *a, **k: True), mock.patch.object(H, "invoice_no", lambda s: "INV1"),
+                   mock.patch.object(H, "period", lambda s: ("2026-12-01", "2026-12-01")), mock.patch.object(H, "set_period", lambda *a: None),
+                   mock.patch.object(H, "attach", lambda *a: False), mock.patch.dict("os.environ", {"HIO_USER": "u", "HIO_PASSWORD": "p"})]
+        portal.login = lambda u, p: None
+        for x in patches: x.start()
+        try:
+            try: H.main(); out = "ok"
+            except SystemExit as e: out = str(e)
+        finally:
+            for x in patches: x.stop()
+        return tables, portal, out
+
+    def test_unmapped_item_with_the_option_goes_in_and_the_run_is_done(self):
+        t, portal, out = self.go([line(1, "ECG", 1, 80, True, 12), line(2, "Cap", 2, 5)], other=True)
+        self.assertEqual(out, "ok"); self.assertEqual(t["hio_run"][0]["status"], "DONE")
+        self.assertEqual(t["jobs"]["ap"]["status"], "ITEMS_ADDED")
+
+    def test_unmapped_item_without_the_option_names_its_reason_everywhere(self):
+        t, portal, out = self.go([line(1, "ECG", 1, 80, True, 12), line(2, "Cap", 2, 5)], other=False)
+        self.assertEqual(t["jobs"]["ap"]["status"], "FAILED"); self.assertIn("[UNMAPPED_ITEM]", t["jobs"]["ap"]["log"][0])
+        self.assertIn("not completed", out); self.assertEqual(t["hio_run"][0]["status"], "FAILED")
+
+    def test_each_refusal_has_its_own_code(self):
+        for bad, code in ((line(2, "Cap", 2, 0), "UNMAPPED_NO_QTY_OR_PRICE"), (line(2, "", 2, 5), "UNMAPPED_NO_NAME")):
+            t, _, _ = self.go([line(1, "ECG", 1, 80, True, 12), bad], other=True)
+            self.assertIn(f"[{code}]", t["jobs"]["ap"]["log"][0])
+
+    def test_public_log_never_carries_names(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): t, _, out = self.go([line(1, "Secret Name", 1, 80, True, 12), line(2, "Hidden item", 2, 5)], other=False)
+        self.assertNotIn("Secret", buf.getvalue() + out); self.assertNotIn("Hidden", buf.getvalue() + out)
+        self.assertIn("reason=UNMAPPED_ITEM", buf.getvalue())
 
 
 if __name__ == "__main__": unittest.main()
