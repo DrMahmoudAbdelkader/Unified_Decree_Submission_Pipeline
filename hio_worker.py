@@ -325,6 +325,26 @@ def attach(site, approval_id, start, log):
     log.append(f"attached {len(pdf) // 1024} KB PDF")
     return True
 
+class PriceConflict(RuntimeError): pass
+APPROVAL = None
+
+def record_price(kind, code, name, app_price, site_price):
+    """-> True when a person already approved sending this item at this site price; otherwise it is reported as OPEN"""
+    q = {"approval_id": "eq." + APPROVAL, "list": "eq." + kind, "code": "eq." + str(code)}
+    old = db("GET", "hio_price_conflicts", params=q)
+    same = bool(old) and abs(float(old[0]["site_price"]) - site_price) <= 0.01
+    if same and old[0]["status"] == "FORCED": return True
+    if not (same and old[0]["status"] == "OPEN"):
+        db("POST", "hio_price_conflicts", params={"on_conflict": "approval_id,list,code"}, headers={"Prefer": "resolution=merge-duplicates"},
+           json={"approval_id": APPROVAL, "list": kind, "code": str(code), "item_name": name, "app_price": app_price, "site_price": site_price,
+                 "status": "OPEN", "note": None, "decided_by": None, "decided_at": None, "detected_at": now()})
+    return False
+
+def check_price(kind, code, name, price, box):
+    fixed = number_(box.get("value")) if box and box.get("value") else 0
+    if price and fixed and abs(fixed - price) > 0.01 and not record_price(kind, code, name, price, fixed):
+        raise PriceConflict(f"the site enforces {fixed:g} but the purchasing says {price:g}: review it under price conflicts")
+
 def add_service(site, code, qty, price, index):
     if not index:                                     # walk the site's category tree once
         for m in list(site.options("radMasterClass")):
@@ -336,6 +356,7 @@ def add_service(site, code, qty, price, index):
     m, c = index[str(code)]
     site.pick("radMasterClass", m); site.pick("drpClassification", c); site.pick("drpservice", str(code))
     box = site.page.select_one(f'[name="{C}txtservicePrice"]')   # editable only when the site has no fixed price
+    check_price("S", code, str(code), price, box)
     extra = {"txtservicePrice": f"{price:g}"} if price and box and not box.has_attr("disabled") and not box.get("value") else {}
     site.post(target="btnAdd", txtServiceID=str(code), txtCount=f"{qty:g}", **extra)
 
@@ -357,6 +378,7 @@ def add_drug(site, code, qty, price, category):
         return False
     if not find(): raise RuntimeError(f"drug {code} was not found on the site")
     box = site.page.select_one(f'[name="{C}txtprice"]')
+    check_price("I", code, str(code), price, box)
     extra = {}
     if box and not box.has_attr("disabled"):          # the site has no fixed price for it
         if not price: raise RuntimeError(f"drug {code}: the app has no single unit price for it")
@@ -390,6 +412,7 @@ def add_missing(site, missing, want, index, reopen, log):
                 if key in align(want, on_invoice(site)): break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
             except (Cancelled, SessionLost): raise
+            except PriceConflict as e: log.append(f"PRICE CONFLICT {label(key)} {w['name']}: {e}"); dirty = True; break
             except Exception as e: error = f"{type(e).__name__}: {e}"
             dirty = True
         else: log.append(f"NOT ADDED {label(key)} {w['name']}: {error}")
@@ -429,6 +452,8 @@ def sync(site, approvals):
 
 def one(site, approval_id, lines, apply, replace, index, other=False):
     """returns the job fields for one approval"""
+    global APPROVAL
+    APPROVAL = approval_id
     start, end, lines = bill_plan(approval_id, lines)
     want, log = plan(lines, other), []
     if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]):
@@ -436,6 +461,9 @@ def one(site, approval_id, lines, apply, replace, index, other=False):
     inv = invoice_no(site)
     if not inv: return {"status": "NOT_PENDING", "site_state": "PENDING", "log": ["the site shows no invoice for this approval"]}
     diff = compare(want, align(want, on_invoice(site)))
+    for d in diff:                                      # lines already on the invoice at another price
+        if d["state"] == "ok" and d["list"] != "O" and d["app_price"] and d["site_price"] and abs(d["app_price"] - d["site_price"]) > 0.01:
+            if not record_price(d["list"], d["code"], d["name"], d["app_price"], d["site_price"]): log.append(f"PRICE CONFLICT {d['code']} {d['name']}: site {d['site_price']:g}, purchasing {d['app_price']:g}")
     result = lambda status: {"status": status, "site_state": "PENDING", "invoice_no": inv, "diff": diff, "log": log}
     log.append(f"bill period in app {start} to {end}; on site {' to '.join(period(site))}")
     if not apply: return result("MATCHED" if all(d["state"] == "ok" for d in diff) and period(site) == (start, end) else "CHECKED")
