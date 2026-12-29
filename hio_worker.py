@@ -5,6 +5,7 @@
 An item with no HIO code (not mapped, or a custom "other" line) is added through the portal's
 "other service" box (name, quantity, price) when the run was started with allow_other.
 The repository is public: never print patient data, codes or page text."""
+import json
 import base64, datetime as dt, io, os, re, sys, time
 from urllib.parse import urljoin
 import requests
@@ -442,12 +443,39 @@ def build_index(site, index, need):
             if need and need <= set(index): return
     index["*complete"] = True
 
+INDEX_FILE = os.environ.get("HIO_INDEX_FILE", "")     # portal service tree kept between runs (catalogue codes only)
+def load_index():
+    try:
+        with open(INDEX_FILE) as f: return {k: tuple(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError): return {}
+
+def save_index(index):
+    keep = {k: v for k, v in index.items() if k != "*complete"}
+    if INDEX_FILE and keep:
+        with open(INDEX_FILE, "w") as f: json.dump(keep, f)
+
+def selected(site, name):
+    o = site.page.select_one(f'[name="{C}{name}"] option[selected]')
+    return o.get("value") if o else None
+
+def open_class(site, code, m, c):
+    """show the category that lists this service, posting only what is not already selected. False: the entry is out of date"""
+    if selected(site, "radMasterClass") != m or c not in site.options("drpClassification"):
+        if m not in site.options("radMasterClass"): return False
+        site.pick("radMasterClass", m)
+    if selected(site, "drpClassification") != c or str(code) not in site.options("drpservice"):
+        if c not in site.options("drpClassification"): return False
+        site.pick("drpClassification", c)
+    return str(code) in site.options("drpservice")
+
 def add_service(site, code, qty, price, index, need=()):
     if str(code) not in index and not index.get("*complete"):
         build_index(site, index, {str(code), *map(str, need)})
     if str(code) not in index: raise Refused("SERVICE_NOT_OFFERED", f"service {code} is not offered by the site")
-    m, c = index[str(code)]
-    site.pick("radMasterClass", m); site.pick("drpClassification", c); site.pick("drpservice", str(code))
+    if not open_class(site, code, *index[str(code)]):     # the site moved it since it was remembered: read the tree again
+        index.clear(); build_index(site, index, {str(code), *map(str, need)})
+        if str(code) not in index or not open_class(site, code, *index[str(code)]): raise Refused("SERVICE_NOT_OFFERED", f"service {code} is not offered by the site")
+    site.pick("drpservice", str(code))
     box = site.page.select_one(f'[name="{C}txtservicePrice"]')   # editable only when the site has no fixed price
     check_price("S", code, str(code), price, box)
     extra = {"txtservicePrice": f"{price:g}"} if price and box and not box.has_attr("disabled") and not box.get("value") else {}
@@ -499,12 +527,19 @@ def portal_msg(site, *ids):
 
 def label(key): return "other service" if key[0] == "O" else key[1]
 
-def add_missing(site, missing, want, index, reopen, log):
+def add_missing(site, missing, want, index, reopen, log, budget=None, must=()):
+    """budget = [items that may still be added in this run]; keys in must (removed to be re-entered) ignore it.
+    Only items that really went in are counted, so items that keep failing cannot block the rest. Returns how many were left."""
     """one item failing or raising a warning must not stop the others: reopen the approval for a clean form"""
     trace(f"ITEMS add_missing begin count={len(missing)}")
-    dirty = False
+    dirty, left = False, 0
+    def took():
+        if budget: budget[0] -= 1
+    missing = sorted(missing, key=lambda k: (k not in must, k[0], index.get(str(k[1]), ("", "")) if k[0] == "S" else ("", "")))
     need = {str(k[1]) for k in missing if k[0] == "S"}
     for key in missing:
+        if budget and budget[0] <= 0 and key not in must:
+            left += 1; continue
         trace(f"ITEM begin type={key[0]}" + (f" code={key[1]}" if key[0] in ("S", "I") else ""))     # catalogue codes are public, never a name or a patient
         w, error = want[key], ""
         for _ in range(2):
@@ -521,7 +556,7 @@ def add_missing(site, missing, want, index, reopen, log):
                     log.append(f"site warning for {label(key)}: {site.text('lbAlert')}")
                     dirty = True
                 if key in align(want, on_invoice(site)):
-                    trace(f"ITEM added and verified type={key[0]}")
+                    trace(f"ITEM added and verified type={key[0]}"); took()
                     break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
                 trace(f"ITEM not verified after portal postback type={key[0]} portal_said={portal_msg(site, 'lbmsgDrug' if key[0] == 'I' else 'lbmsg')} warning={'yes' if site.text('lbAlert') else 'no'}")
@@ -532,10 +567,13 @@ def add_missing(site, missing, want, index, reopen, log):
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
                 trace(f"ITEM exception type={key[0]} reason={reason(e)}")
+                if getattr(e, "code", "") in ("SERVICE_NOT_OFFERED", "DRUG_NO_SINGLE_PRICE"):     # a second try cannot change these
+                    log.append(f"NOT ADDED {label(key)} {w['name']}: {error}"); dirty = True; break
             dirty = True
         else:
             trace(f"ITEM failed after retries type={key[0]}")
             log.append(f"NOT ADDED {label(key)} {w['name']}: {error}")
+    return left
 
 # ------------------------------------------------------------------ app data
 def load_lines(approval_id, other):
@@ -579,7 +617,7 @@ def sync(site, approvals):
         state = "PENDING" if hit else "NEW" if any(number in r for r in new) else "NOT_FOUND"
         job_row(approval_id, site_state=state, invoice_no=(hit[-1] or None) if hit else None)
 
-def one(site, family, apply, replace, index, other=False):
+def one(site, family, apply, replace, index, other=False, budget=None, deferred=None):
     """one invoice: the original approval together with its extensions. family = [(approval_id, lines)], original first"""
     global APPROVAL
     APPROVAL = approval_id = family[0][0]
@@ -633,7 +671,8 @@ def one(site, family, apply, replace, index, other=False):
         mark_step("read current lines before adding missing lines")
         have = align(want, on_invoice(site))
         mark_step("add and verify each missing invoice line")
-        add_missing(site, [k for k in want if k not in have], want, index, reopen, log)
+        must = {k for k in want if k not in have and any((d["list"], d["code"]) == k[:2] for d in wrong)}
+        left = add_missing(site, [k for k in want if k not in have], want, index, reopen, log, budget, must)
         mark_step("reopen approval after item changes")
         reopen()
         mark_step("final invoice comparison")
@@ -644,6 +683,11 @@ def one(site, family, apply, replace, index, other=False):
         trace(f"APPROVAL failed during invoice edit: reason={reason(e)}")
         log.append(f"{type(e).__name__}: {e}")
         return result("FAILED")
+    if left:          # this run's share is done: the attachment waits until every item is in
+        log.append(f"{left} items left for the next run: run again on this approval")
+        trace(f"RUN item limit reached items_left={left}")
+        if deferred is not None: deferred.append(left)
+        return result("PARTIAL")
     mark_step("attach/verify bill PDFs")
     try: attached = attach(site, [f"{b[0]}/{b[1]}" for b in bills], log)   # even if an item failed
     except (Cancelled, SessionLost): raise
@@ -683,7 +727,10 @@ def main():
         trace(f"RUN portal session ready; next_stage={stage}")
         if mode == "sync": sync(site, approvals)
         else:
-            index, outcome = {}, {}
+            index, outcome = load_index(), {}
+            limit, deferred = int(os.environ.get("HIO_MAX_ITEMS") or 30), []
+            budget = [limit] if limit > 0 else None
+            trace(f"RUN item limit={limit} remembered_services={len(index)}")
             done, handled, other = 0, set(), bool(run.get("allow_other"))
             for chosen in approvals:
                 if chosen in handled: continue
@@ -693,7 +740,7 @@ def main():
                 for retry in (True, False):
                     try:
                         family = load_family(lines[chosen][0]["approval_number"], other) or family
-                        fields = one(site, family, mode == "apply", run["allow_extra"], index, other)
+                        fields = one(site, family, mode == "apply", run["allow_extra"], index, other, budget, deferred)
                     except SessionLost:
                         trace(f"APPROVAL session lost at step={CURRENT_STEP}; retry={retry}")
                         if retry:
@@ -714,13 +761,16 @@ def main():
                     handled.add(member)
                 done = len(handled & set(approvals))
                 outcome[fields["status"]] = outcome.get(fields["status"], 0) + 1
-                run_row(done=done)
+                run_row(done=done); save_index(index)
         trace(f"RUN processing loop ended outcomes={outcome if mode != 'sync' else {'sync': 'complete'}}")
         if mode == "sync":
             run_row(status="DONE", captcha_image=None)
             return print("finished: sync (reads the lists only)")
         print("finished:", mode, outcome)
         failures = set(outcome) & {"FAILED", "REVIEW", "NOT_PENDING", "PARTIAL", "ATTACH_FAILED"}
+        if failures == {"PARTIAL"} and len(deferred) == outcome["PARTIAL"]:     # nothing failed outright, items are only waiting
+            run_row(status="DONE", message=f"{sum(deferred)} items left: run again", captcha_image=None)
+            return print("finished: items left for the next run")
         if failures:
             run_row(status="FAILED", message="Approval results: " + ", ".join(f"{k}={outcome[k]}" for k in sorted(failures)), captcha_image=None)
             sys.exit("some approvals were not completed; see preceding APPROVAL FAILED/RESULT log lines and app details")

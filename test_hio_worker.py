@@ -360,4 +360,26 @@ class WholeRun(unittest.TestCase):
         self.assertIn("reason=UNMAPPED_ITEM", buf.getvalue())
 
 
+class SpeedAndLimit(unittest.TestCase):
+    def run_limit(self, budget, must=()):
+        have, want = set(), {("I", n): {"qty": 1, "name": "x", "price": 1, "category": ""} for n in range(5)}
+        with mock.patch.object(H, "run_row"), mock.patch.object(H, "on_invoice", lambda s: have), mock.patch.object(H, "align", lambda w, h: h), \
+             mock.patch.object(H, "add_drug", lambda s, code, *a: have.add(("I", code))):
+            site = mock.Mock(); site.text.return_value = ""
+            left = H.add_missing(site, list(want), want, {}, None, [], budget, must)
+        return left, have
+    def test_limit_counts_added_items_and_reports_the_rest(self):
+        left, have = self.run_limit([2]); self.assertEqual((left, len(have)), (3, 2))
+    def test_removed_rows_are_always_put_back(self):
+        left, have = self.run_limit([0], {("I", 3), ("I", 4)}); self.assertEqual((left, have), (3, {("I", 3), ("I", 4)}))
+    def test_a_remembered_service_skips_the_tree_walk_and_a_stale_one_is_reread(self):
+        for entry in (("12", "c"), ("11", "gone")):
+            s = FakePortal(); H.add_service(s, "104", 1, 1.0, {"104": entry})
+            self.assertEqual((s.posts[-1][0].split("$")[-1], s.posts[-1][3]["txtServiceID"]), ("btnAdd", "104"))
+            walked = any(p[3].get("drpClassification") == "a" for p in s.posts)   # "a" is visited only by a tree walk
+            self.assertEqual(walked, entry[1] == "gone")
+
+    def test_no_limit(self):
+        self.assertEqual(self.run_limit(None)[0], 0)
+
 if __name__ == "__main__": unittest.main()
