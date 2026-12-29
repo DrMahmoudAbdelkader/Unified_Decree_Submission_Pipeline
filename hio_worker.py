@@ -156,7 +156,8 @@ class Site:
     # ------------------------------------------------------------ pages
     def _take(s, r):
         trace(f"HTTP response status={r.status_code} bytes={len(r.content or b'')} content_type={r.headers.get('Content-Type', 'unknown')}")
-        r.raise_for_status()
+        if r.status_code >= 400:      # a portal server error: name it, with the step it happened in (the page text is never logged)
+            raise Refused(f"PORTAL_HTTP_{r.status_code}", f"the portal answered HTTP {r.status_code} ({len(r.content or b'')} bytes) during '{getattr(s, 'last', '')}'")
         if "ProviderLogin" in r.url:
             trace("Portal redirected to login; session is lost")
             raise SessionLost()
@@ -181,6 +182,7 @@ class Site:
             raise Refused("PORTAL_NOT_A_PAGE", "HIO returned an unexpected non-page response; current form was preserved")
         s.url, s.page = r.url, soup
     def get(s, path):
+        s.last = f"GET {path}"
         mark_step(f"portal GET {path}")
         trace(f"PORTAL GET begin path={path}")
         s._take(s.h.get(urljoin(BASE, path), timeout=120, headers={"Referer": BASE + "HomeHospital.aspx"}))
@@ -191,6 +193,7 @@ class Site:
         return d
     def post(s, target="", button=None, arg="", files=None, **changes):
         action = target or (f"button:{button}" if button else "form-post")
+        s.last = f"POST {action}"
         mark_step(f"portal POST action={action} upload={'yes' if files else 'no'}")
         trace(f"PORTAL POST begin action={action} upload={'yes' if files else 'no'}")
         d = s.fields(); d.update({k if k.startswith("ctl00") else C + k: v for k, v in changes.items()})
@@ -431,8 +434,7 @@ def build_index(site, index, need):
     """walk the site's category tree; stop as soon as every wanted code is found (the full walk takes minutes).
     index['*complete'] is set only when the whole tree was read, so a later approval knows whether a missing code is really not offered"""
     need = {str(c) for c in need}
-    for m in list(site.options("radMasterClass")):
-        if m == OTHER_CLASS: continue                 # holds no catalogue services
+    for m in sorted(site.options("radMasterClass"), key=lambda v: v == OTHER_CLASS):     # «اخرى» last: reached only when nothing else has the code
         site.pick("radMasterClass", m)
         for c in list(site.options("drpClassification")):
             site.pick("drpClassification", c)
@@ -503,7 +505,7 @@ def add_missing(site, missing, want, index, reopen, log):
     dirty = False
     need = {str(k[1]) for k in missing if k[0] == "S"}
     for key in missing:
-        trace(f"ITEM begin type={key[0]}")
+        trace(f"ITEM begin type={key[0]}" + (f" code={key[1]}" if key[0] in ("S", "I") else ""))     # catalogue codes are public, never a name or a patient
         w, error = want[key], ""
         for _ in range(2):
             run_row()                                  # heartbeat and cancel

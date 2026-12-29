@@ -187,9 +187,39 @@ class ServiceTree(unittest.TestCase):
         self.assertNotIn("106", idx)
         H.build_index(s, idx, {"106"}); self.assertIn("106", idx)
 
-    def test_the_other_category_is_never_walked(self):
+    def test_the_other_category_is_walked_last_and_only_when_needed(self):
         s, idx = FakePortal(), {}; H.build_index(s, idx, {"999"})
-        self.assertNotIn("1000", [p[3].get("radMasterClass") for p in s.posts])
+        picks = [p[3]["radMasterClass"] for p in s.posts if "radMasterClass" in p[3]]
+        self.assertEqual(picks[-1], "1000")
+        s2, idx2 = FakePortal(), {}; H.build_index(s2, idx2, {"101"})
+        self.assertNotIn("1000", [p[3].get("radMasterClass") for p in s2.posts])
+
+
+class PortalErrors(unittest.TestCase):
+    class Resp:
+        def __init__(self, status, body=b"x" * 100, url="https://x/page.aspx"): self.status_code, self.content, self.url, self.headers, self.text = status, body, url, {}, "oops"
+
+    def test_a_server_error_is_named_with_its_step(self):
+        s = H.Site(); s.last = "POST txtDrugID"
+        with self.assertRaises(H.Refused) as c: s._take(self.Resp(500, b"x" * 3505))
+        self.assertEqual(c.exception.code, "PORTAL_HTTP_500"); self.assertIn("txtDrugID", str(c.exception)); self.assertNotIn("https", str(c.exception))
+
+    def test_a_server_error_is_reported_not_added_and_the_next_item_goes_on(self):
+        s = FakePortal(); want = H.plan([line(1, "Cap", 1, 5), line(2, "Zinc", 1, 1)], other=True); real = H.add_other
+        def boom(site, name, qty, price):
+            if name == "Cap": raise H.Refused("PORTAL_HTTP_500", "x")
+            return real(site, name, qty, price)
+        log = []
+        with mock.patch.object(H, "add_other", boom), mock.patch.object(H, "run_row", lambda **k: {}):
+            H.add_missing(s, list(want), want, {}, lambda: None, log)
+        self.assertEqual([r[1] for r in s.services], ["Zinc"]); self.assertTrue(any("PORTAL_HTTP_500" in x for x in log))
+
+    def test_catalogue_codes_are_in_the_public_log_names_are_not(self):
+        import io, contextlib
+        s = FakePortal(); want = {("S", 101): {"qty": 1.0, "price": 5.0, "name": "Secret name", "category": None}}; buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(H, "add_service", lambda *a, **k: None), mock.patch.object(H, "run_row", lambda **k: {}):
+            H.add_missing(s, list(want), want, {}, lambda: None, [])
+        self.assertIn("ITEM begin type=S code=101", buf.getvalue()); self.assertNotIn("Secret", buf.getvalue())
 
 
 class Deleting(unittest.TestCase):
