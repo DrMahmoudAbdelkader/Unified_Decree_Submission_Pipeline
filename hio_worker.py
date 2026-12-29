@@ -391,6 +391,17 @@ def make_pdf(parts):
             new = small.new_page(width=page.rect.width, height=page.rect.height)
             new.insert_image(new.rect, stream=page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY).tobytes("jpg", jpg_quality=quality))
         data = small.tobytes(garbage=4, deflate=True)
+    for dpi in (150, 120, 100):           # still too big: black and white (1 bit), far smaller and text stays sharp
+        if len(data) < 1_000_000: break
+        from PIL import Image
+        small = fitz.open()
+        for page in doc:
+            px = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+            bw = Image.frombytes("L", (px.width, px.height), px.samples).point(lambda v: 255 if v > 175 else 0).convert("1")
+            buf = io.BytesIO(); bw.save(buf, format="PNG", optimize=True)
+            small.new_page(width=page.rect.width, height=page.rect.height).insert_image(page.rect, stream=buf.getvalue())
+        data = small.tobytes(garbage=4, deflate=True)
+        trace(f"ATTACHMENT black-and-white dpi={dpi} bytes={len(data)}")
     if len(data) >= 1_000_000: raise Refused("PDF_TOO_BIG", f"the PDF is still {len(data) // 1024} KB after compression")
     return data
 
@@ -507,7 +518,10 @@ def add_service(site, code, qty, price, index, need=(), name=None):
 def add_drug(site, code, qty, price, category, name=None):
     """choose by the drug's code box, as a person does, and save only if the site really selected that drug"""
     def choose():
-        site.post(target="txtDrugID", txtDrugID=str(code))
+        try: site.post(target="txtDrugID", txtDrugID=str(code))
+        except Refused as e:
+            if e.code != "PORTAL_HTTP_500": raise
+            raise Refused("DRUG_CODE_CRASHES", f"the portal answers HTTP 500 when drug code {code} is typed")
         chosen = site.page.select_one(f'[name="{C}drpdrug"] option[selected]')
         return bool(chosen) and chosen.get("value") == str(code)
     def find():
@@ -592,7 +606,7 @@ def add_missing(site, missing, want, index, reopen, log, budget=None, must=(), o
                     dirty = True
                 if key in align(want, on_invoice(site)):
                     trace(f"ITEM added and verified type={key[0]}" + (" via=other_service" if as_other else "")); took()
-                    if as_other: log.append(f"ADDED AS OTHER SERVICE (the site does not offer code {key[1]}): {w['name']}")
+                    if as_other: log.append(f"ADDED AS OTHER SERVICE (the site could not add code {key[1]}): {w['name']}")
                     break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
                 trace(f"ITEM not verified after portal postback type={key[0]} portal_said={portal_msg(site, 'lbmsgDrug' if key[0] == 'I' else 'lbmsg')} warning={'yes' if site.text('lbAlert') else 'no'}")
@@ -603,7 +617,9 @@ def add_missing(site, missing, want, index, reopen, log, budget=None, must=(), o
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
                 trace(f"ITEM exception type={key[0]} reason={reason(e)}")
-                if getattr(e, "code", "") in ("SERVICE_NOT_OFFERED", "DRUG_NOT_FOUND") and other and w.get("alt") and not as_other:
+                why = getattr(e, "code", "")
+                crashes = why == "DRUG_CODE_CRASHES" and not tries          # only when a clean retry crashed too
+                if (why in ("SERVICE_NOT_OFFERED", "DRUG_NOT_FOUND") or crashes) and other and w.get("alt") and not as_other:
                     trace(f"ITEM code not offered; using the other service box type={key[0]} code={key[1]}")
                     tries, as_other, dirty = 2, True, True
                     continue
