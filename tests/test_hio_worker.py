@@ -243,6 +243,20 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(t["jobs"]["ap"]["status"], "FAILED"); self.assertIn("[UNMAPPED_ITEM]", t["jobs"]["ap"]["log"][0])
         self.assertIn("not completed", out); self.assertEqual(t["hio_run"][0]["status"], "FAILED")
 
+    def test_the_refusal_says_which_lines_and_that_the_option_was_off(self):
+        t, _, _ = self.go([line(1, "ECG", 1, 80, True, 12), line(2, "Cap", 2, 5)], other=False)
+        msg = t["jobs"]["ap"]["log"][0]
+        self.assertIn("allow_other=false", msg); self.assertIn("Cap x2 @5", msg); self.assertIn("1 line(s)", msg)
+
+    def test_public_log_states_the_run_options_and_counts(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): self.go([line(1, "ECG", 1, 80, True, 12), line(2, "Cap", 2, 5)], other=True)
+        out = buf.getvalue()
+        for want in ("allow_other=True", "allow_other_column=present", "LINES loaded n=2 mapped=1 unmapped=1 unmapped_named=1 unmapped_priced=1", "PLAN expected invoice rows=2", "DIFF ok=1 missing=1", "OTHER SERVICE posted; portal said ADDED", "ITEM added and verified type=O"):
+            self.assertIn(want, out)
+        self.assertNotIn("Cap", out)
+
     def test_each_refusal_has_its_own_code(self):
         for bad, code in ((line(2, "Cap", 2, 0), "UNMAPPED_NO_QTY_OR_PRICE"), (line(2, "", 2, 5), "UNMAPPED_NO_NAME")):
             t, _, _ = self.go([line(1, "ECG", 1, 80, True, 12), bad], other=True)
