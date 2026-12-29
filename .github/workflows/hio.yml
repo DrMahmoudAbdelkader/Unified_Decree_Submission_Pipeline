@@ -18,9 +18,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: .github/workflows/hio.yml
+      - uses: actions/cache@v4
+        with:
+          path: hio_index.json
+          key: hio-index-${{ github.run_id }}
+          restore-keys: hio-index-
       - run: pip install --disable-pip-version-check --quiet requests==2.32.3 beautifulsoup4==4.12.3 ddddocr==1.5.6 pillow==10.4.0 pymupdf==1.24.10
       - run: python hio_worker.py
         env:
+          HIO_INDEX_FILE: hio_index.json
+          HIO_MAX_ITEMS: ${{ vars.HIO_MAX_ITEMS || '30' }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           HIO_USER: ${{ secrets.HIO_USER }}
