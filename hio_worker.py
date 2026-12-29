@@ -32,10 +32,18 @@ def db(method, path, **kw):
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 
+CURRENT_STEP = "startup"
+
 def trace(message):
     """Timestamped diagnostic output for the GitHub Actions log; never log payloads."""
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"[{stamp}] {message}", flush=True)
+
+def mark_step(name):
+    """Remember the active operation so caught per-approval errors identify where they happened."""
+    global CURRENT_STEP
+    CURRENT_STEP = name
+    trace(f"STEP begin: {name}")
 
 def run_row(**change):
     """update the run record (also the heartbeat); stops the run if the user pressed cancel"""
@@ -165,6 +173,7 @@ class Site:
             raise RuntimeError("HIO returned an unexpected non-page response; current form was preserved")
         s.url, s.page = r.url, soup
     def get(s, path):
+        mark_step(f"portal GET {path}")
         trace(f"PORTAL GET begin path={path}")
         s._take(s.h.get(urljoin(BASE, path), timeout=120, headers={"Referer": BASE + "HomeHospital.aspx"}))
         trace(f"PORTAL GET complete path={path}")
@@ -174,6 +183,7 @@ class Site:
         return d
     def post(s, target="", button=None, arg="", files=None, **changes):
         action = target or (f"button:{button}" if button else "form-post")
+        mark_step(f"portal POST action={action} upload={'yes' if files else 'no'}")
         trace(f"PORTAL POST begin action={action} upload={'yes' if files else 'no'}")
         d = s.fields(); d.update({k if k.startswith("ctl00") else C + k: v for k, v in changes.items()})
         d["__EVENTTARGET"], d["__EVENTARGUMENT"] = (target if target.startswith("ctl00") else C + target) if target else "", arg
@@ -532,6 +542,7 @@ def one(site, family, apply, replace, index, other=False):
     """one invoice: the original approval together with its extensions. family = [(approval_id, lines)], original first"""
     global APPROVAL
     APPROVAL = approval_id = family[0][0]
+    mark_step("build bill periods")
     bills = []
     for member, rows in family:
         try: bills.append((member, *bill_plan(member, rows)))
@@ -539,14 +550,19 @@ def one(site, family, apply, replace, index, other=False):
     start, end = min(b[1] for b in bills), max(b[2] for b in bills)
     lines = [l for b in bills for l in b[3]]
     extensions = [rows[0]["approval_number"].strip() for _, rows in family if base_number(rows[0]["approval_number"]) != rows[0]["approval_number"].strip()]
+    mark_step("build expected invoice lines")
     want, log = plan(lines, other), []
     if len(family) > 1: log.append("billed together on the original approval: " + ", ".join(rows[0]["approval_number"] for _, rows in family))
+    mark_step("find/open approval in pending-invoice list")
     if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]):
         return {"status": "NOT_PENDING", "log": ["not in pending invoices: a new decision must be accepted on the site first"]}
+    mark_step("validate extensions on invoice")
     unlisted = [n for n in extensions if not any(n in r for r in site.table("grdRenewed"))]
     if unlisted: raise RuntimeError("extension not listed under its original approval: " + ", ".join(unlisted))
+    mark_step("read invoice number and current rows")
     inv = invoice_no(site)
     if not inv: return {"status": "NOT_PENDING", "site_state": "PENDING", "log": ["the site shows no invoice for this approval"]}
+    mark_step("compare expected lines with portal invoice")
     diff = compare(want, align(want, on_invoice(site)))
     for d in diff:                                      # lines already on the invoice at another price
         if d["state"] == "ok" and d["list"] != "O" and d["app_price"] and d["site_price"] and abs(d["app_price"] - d["site_price"]) > 0.01:
@@ -564,14 +580,19 @@ def one(site, family, apply, replace, index, other=False):
     def reopen():
         if not open_pending(site, lines[0]["approval_number"], lines[0]["issue_date"]): raise RuntimeError("could not reopen the invoice")
     try:
+        mark_step("save/verify invoice billing period")
         set_period(site, start, end)
         for d in wrong:
             trace(f"INVOICE remove mismatched row type={d['list']}")
             run_row()
             delete_code(site, d["list"], d["code"], d["name"], d["site_price"] if d["site_price"] is not None else d["app_price"])
+        mark_step("read current lines before adding missing lines")
         have = align(want, on_invoice(site))
+        mark_step("add and verify each missing invoice line")
         add_missing(site, [k for k in want if k not in have], want, index, reopen, log)
+        mark_step("reopen approval after item changes")
         reopen()
+        mark_step("final invoice comparison")
         diff = compare(want, align(want, on_invoice(site)))   # trust only what the invoice shows now
         trace(f"INVOICE final comparison complete lines={len(diff)} non_ok={sum(d['state'] != 'ok' for d in diff)}")
     except (Cancelled, SessionLost): raise
@@ -579,6 +600,7 @@ def one(site, family, apply, replace, index, other=False):
         trace(f"APPROVAL failed during invoice edit: exception={type(e).__name__}")
         log.append(f"{type(e).__name__}: {e}")
         return result("FAILED")
+    mark_step("attach/verify bill PDFs")
     try: attached = attach(site, [f"{b[0]}/{b[1]}" for b in bills], log)   # even if an item failed
     except (Cancelled, SessionLost): raise
     except Exception as e:
@@ -617,28 +639,43 @@ def main():
             for chosen in approvals:
                 if chosen in handled: continue
                 run_row()
+                mark_step("load selected approval family")
                 family = [(chosen, lines[chosen])]
                 for retry in (True, False):
                     try:
                         family = load_family(lines[chosen][0]["approval_number"], other) or family
                         fields = one(site, family, mode == "apply", run["allow_extra"], index, other)
                     except SessionLost:
-                        if retry: login(); continue
+                        trace(f"APPROVAL session lost at step={CURRENT_STEP}; retry={retry}")
+                        if retry:
+                            mark_step("re-login after lost portal session")
+                            login(); continue
                         fields = {"status": "FAILED", "log": ["the site session was lost twice"]}
                     except Cancelled: raise
-                    except Exception as e: fields = {"status": "FAILED", "log": [f"{type(e).__name__}: {e}"]}
+                    except Exception as e:
+                        trace(f"APPROVAL FAILED at step={CURRENT_STEP} exception={type(e).__name__}")
+                        fields = {"status": "FAILED", "log": [f"{type(e).__name__}: {e}"]}
                     break
+                if fields.get("status") in ("FAILED", "PARTIAL", "ATTACH_FAILED", "NOT_PENDING"):
+                    trace(f"APPROVAL RESULT status={fields.get('status')} failed_step={CURRENT_STEP}; see app result for reason")
+                else:
+                    trace(f"APPROVAL RESULT status={fields.get('status')} last_step={CURRENT_STEP}")
                 for member, _ in family:
                     job_row(member, mode=mode, **fields)
                     handled.add(member)
                 done = len(handled & set(approvals))
                 outcome[fields["status"]] = outcome.get(fields["status"], 0) + 1
                 run_row(done=done)
-        trace("RUN completed all approvals")
+        trace(f"RUN processing loop ended outcomes={outcome if mode != 'sync' else {'sync': 'complete'}}")
+        if mode == "sync":
+            run_row(status="DONE", captcha_image=None)
+            return print("finished: sync (reads the lists only)")
+        print("finished:", mode, outcome)
+        failures = set(outcome) & {"FAILED", "REVIEW", "NOT_PENDING", "PARTIAL", "ATTACH_FAILED"}
+        if failures:
+            run_row(status="FAILED", message="Approval results: " + ", ".join(f"{k}={outcome[k]}" for k in sorted(failures)), captcha_image=None)
+            sys.exit("some approvals were not completed; see preceding APPROVAL FAILED/RESULT log lines and app details")
         run_row(status="DONE", captcha_image=None)
-        if mode == "sync": return print("finished: sync (reads the lists only)")
-        print("finished:", mode, outcome)             # counts only
-        if set(outcome) & {"FAILED", "REVIEW", "NOT_PENDING", "PARTIAL", "ATTACH_FAILED"}: sys.exit("some approvals were not completed: see the app")
     except Cancelled:
         run_row(status="CANCELLED", captcha_image=None); print("cancelled")
     except Exception as e:
