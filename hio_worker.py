@@ -208,7 +208,7 @@ class Site:
             b = s.page.select_one(f'[name="{C + button}"]')
             if not b: raise Refused("PORTAL_BUTTON_MISSING", f"button {button} is not on the page")
             d[C + button] = b.get("value", "")
-        s._take(s.h.post(s.url, data=d, files=files, timeout=600, headers={"Referer": s.url, "Origin": ORIGIN}))
+        s._take(s.h.post(s.url, data=d, files=files, timeout=getattr(s, "timeout", 600), headers={"Referer": s.url, "Origin": ORIGIN}))
         trace(f"PORTAL POST complete action={action}")
     def pick(s, name, value): s.post(target=name, **{name: value})
     def options(s, name):
@@ -378,60 +378,153 @@ def delete_code(site, kind, code, name="", price=None):
         site.post(target=grid, arg=f"Delete${n}")
     raise Refused("DELETE_FAILED", f"could not delete code {code}")
 
+LIMIT = 1_000_000                 # the site rejects a file of 1MB or more
+ATTACH_LABELS = ("7", "5")        # "الكل" and "المرفقات الداله على تقديم الخدمة": the only two that mean these papers
+
 def make_pdf(parts):
-    """merge the PDFs; the site rejects 1MB and more, so re-render in grey until it fits"""
+    """merge the PDFs as they are: colours and text untouched"""
     import fitz
     doc = fitz.open()
     for data in parts: doc.insert_pdf(fitz.open(stream=data, filetype="pdf"))
-    data = doc.tobytes(garbage=4, deflate=True)
-    for dpi, quality in ((150, 70), (120, 60), (100, 50), (85, 40)):
-        if len(data) < 1_000_000: break
-        small = fitz.open()
-        for page in doc:
-            new = small.new_page(width=page.rect.width, height=page.rect.height)
-            new.insert_image(new.rect, stream=page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY).tobytes("jpg", jpg_quality=quality))
-        data = small.tobytes(garbage=4, deflate=True)
-    for dpi in (150, 120, 100):           # still too big: black and white (1 bit), far smaller and text stays sharp
-        if len(data) < 1_000_000: break
-        from PIL import Image
-        small = fitz.open()
-        for page in doc:
-            px = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
-            bw = Image.frombytes("L", (px.width, px.height), px.samples).point(lambda v: 255 if v > 175 else 0).convert("1")
-            buf = io.BytesIO(); bw.save(buf, format="PNG", optimize=True)
-            small.new_page(width=page.rect.width, height=page.rect.height).insert_image(page.rect, stream=buf.getvalue())
-        data = small.tobytes(garbage=4, deflate=True)
-        trace(f"ATTACHMENT black-and-white dpi={dpi} bytes={len(data)}")
-    if len(data) >= 1_000_000: raise Refused("PDF_TOO_BIG", f"the PDF is still {len(data) // 1024} KB after compression")
-    return data
+    return doc.tobytes(garbage=4, deflate=True)
 
-def stored_pdfs(folder):
-    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    h, base = {"apikey": key, "Authorization": "Bearer " + key}, os.environ["SUPABASE_URL"] + "/storage/v1/object/"
-    r = requests.post(base + "list/hio-docs", headers=h, json={"prefix": folder, "limit": 100, "sortBy": {"column": "name", "order": "asc"}}, timeout=60)
-    r.raise_for_status()
-    out = []
-    for f in r.json():
-        d = requests.get(base + f"hio-docs/{folder}/{f['name']}", headers=h, timeout=120); d.raise_for_status(); out.append(d.content)
+def split_pdf(data, limit=LIMIT):
+    """files under the limit, cut between pages. Only a page too big by itself is re-rendered, in colour."""
+    if len(data) < limit: return [data]
+    import fitz
+    doc = fitz.open(stream=data, filetype="pdf")
+    def cut(a, b):
+        part = fitz.open(); part.insert_pdf(doc, from_page=a, to_page=b)
+        return part.tobytes(garbage=4, deflate=True)
+    out, start = [], 0
+    while start < len(doc):
+        low, high, best = start, len(doc) - 1, None
+        while low <= high:
+            mid = (low + high) // 2
+            piece = cut(start, mid)
+            if len(piece) < limit: best, end, low = piece, mid, mid + 1
+            else: high = mid - 1
+        if best is None:
+            page, end = doc[start], start
+            for dpi, quality in ((150, 80), (120, 70), (100, 60)):
+                small = fitz.open(); new = small.new_page(width=page.rect.width, height=page.rect.height)
+                new.insert_image(new.rect, stream=page.get_pixmap(dpi=dpi).tobytes("jpg", jpg_quality=quality))
+                best = small.tobytes(garbage=4, deflate=True)
+                if len(best) < limit: break
+            if len(best) >= limit: raise Refused("PDF_TOO_BIG", f"page {start + 1} alone is {len(best) // 1024} KB")
+        out.append(best); start = end + 1
     return out
 
-def attach(site, folders, log):
-    trace("ATTACHMENT check existing portal attachments")
+def html_to_pdf(html):
+    """print the claim module's own page with Chrome, as its print dialog does"""
+    import pathlib, shutil, subprocess, tempfile
+    chrome = os.environ.get("CHROME_BIN") or next((p for p in map(shutil.which, ("google-chrome", "chromium", "chromium-browser")) if p), None)
+    if not chrome: raise Refused("NO_CHROME", "no Chrome on the runner")
+    with tempfile.TemporaryDirectory() as tmp:
+        page, out = pathlib.Path(tmp, "pack.html"), pathlib.Path(tmp, "pack.pdf")
+        page.write_bytes(html)
+        subprocess.run([chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-pdf-header-footer", "--virtual-time-budget=20000",
+                        f"--user-data-dir={tmp}/profile", f"--print-to-pdf={out}", page.as_uri()], check=True, capture_output=True, timeout=240)
+        if not out.exists() or not out.stat().st_size: raise Refused("PDF_NOT_MADE", "Chrome produced no PDF")
+        return out.read_bytes()
+
+def storage(method, path, **kw):
+    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+    headers = {"apikey": key, "Authorization": "Bearer " + key, **kw.pop("headers", {})}
+    r = requests.request(method, os.environ["SUPABASE_URL"] + "/storage/v1/object/" + path, headers=headers, timeout=120, **kw)
+    r.raise_for_status()
+    return r
+
+def file_names(folder):
+    return [f["name"] for f in storage("POST", "list/hio-docs", json={"prefix": folder, "limit": 100, "sortBy": {"column": "name", "order": "asc"}}).json()]
+
+def stored_pdfs(folder):
+    return [storage("GET", f"hio-docs/{folder}/{n}").content for n in file_names(folder) if n.lower().endswith(".pdf")]
+
+def claim_packs(ids):
+    """[(approval_id, file)]: the newest claim paper the app saved for each approval"""
+    found = ((i, sorted(n for n in file_names(f"{i}/claim") if n.startswith("pack_"))) for i in ids)
+    return [(i, names[-1]) for i, names in found if names]
+
+def upload(site, parts, reopen, log, done=0, on_sent=lambda n: None):
+    """one file after another under the two allowed labels, believing only the site's attachment grid"""
+    most = int(os.environ.get("HIO_MAX_PARTS") or 3)     # in a hand test the site stopped answering after a few uploads
+    if len(parts) > most: raise Refused("TOO_MANY_PARTS", f"the papers need {len(parts)} files, the limit is {most}: print less for this approval")
+    for n in range(done, len(parts)):
+        run_row()
+        before = len(site.table("grdDoc"))
+        trace(f"ATTACHMENT upload begin part={n + 1}/{len(parts)} bytes={len(parts[n])} document_type={ATTACH_LABELS[n % 2]}")
+        site.timeout = (30, 150)                          # a stuck upload never answers
+        try: site.post(button="btnUpload", files={C + "FileUpload1": (f"attachment-{n + 1}.pdf", parts[n], "application/pdf")}, drpDocType=ATTACH_LABELS[n % 2])
+        except requests.exceptions.RequestException:
+            trace("ATTACHMENT upload got no answer; reading the invoice again"); reopen()
+        finally: site.timeout = 600
+        if len(site.table("grdDoc")) <= before:
+            raise Refused("ATTACH_NOT_KEPT", f"the site did not keep file {n + 1} of {len(parts)}: {site.text('lbmsg_doc')}")
+        on_sent(n + 1)
+        log.append(f"attached file {n + 1} of {len(parts)} ({len(parts[n]) // 1024} KB)")
+
+def attach_pack(site, packs, reopen, log):
+    """claim papers of one invoice (original and extensions together); remembers what already went in"""
+    ids, names = [i for i, _ in packs], [f"{i}/{n}" for i, n in packs]
+    marker = f"sent_{max(n for _, n in packs)[len('pack_'):-len('.html')]}.json"
+    old = storage("GET", f"hio-docs/{ids[0]}/claim/{marker}").json() if marker in file_names(f"{ids[0]}/claim") else {}
+    done = old.get("sent", 0) if old.get("packs") == names else 0
+    if done and done >= old.get("total", 0):
+        log.append("this claim paper is already on the invoice: nothing uploaded"); return
+    mark_step("render claim papers to PDF")
+    parts = split_pdf(make_pdf([html_to_pdf(storage("GET", f"hio-docs/{i}/claim/{n}").content) for i, n in packs]))
+    def on_sent(count):
+        for i in ids:
+            storage("POST", f"hio-docs/{i}/claim/{marker}", headers={"Content-Type": "application/json", "x-upsert": "true"},
+                    data=json.dumps({"packs": names, "sent": count, "total": len(parts)}))
+    upload(site, parts, reopen, log, done, on_sent)
+
+def attach(site, folders, log, ids=(), reopen=lambda: None):
+    packs = claim_packs(ids)
+    if packs:                                   # the claim module's own papers win over hand-uploaded files
+        attach_pack(site, packs, reopen, log); return True
     if site.table("grdDoc"):
-        trace("ATTACHMENT already present; skipping upload")
         log.append("the invoice already has an attachment: nothing uploaded"); return True
-    parts = [p for folder in folders for p in stored_pdfs(folder)]
-    if not parts:
-        trace("ATTACHMENT no PDFs found in configured storage folders")
+    files = [p for folder in folders for p in stored_pdfs(folder)]
+    if not files:
         log.append("items done; no PDF was uploaded in the app for this bill"); return False
-    trace(f"ATTACHMENT preparing merged PDF files={len(parts)}")
-    pdf = make_pdf(parts)
-    trace(f"ATTACHMENT upload begin bytes={len(pdf)} document_type=7")
-    site.post(button="btnUpload", files={C + "FileUpload1": ("attachment.pdf", pdf, "application/pdf")}, drpDocType="7")
-    if not site.table("grdDoc"): raise Refused("ATTACH_NOT_KEPT", "the site did not keep the attachment: " + site.text("lbmsg_doc"))
-    trace("ATTACHMENT upload verified in portal grid")
-    log.append(f"attached {len(pdf) // 1024} KB PDF")
+    upload(site, split_pdf(make_pdf(files)), reopen, log)
     return True
+
+def attach_only(site, ids, login):
+    """mode 'attach': put the saved claim papers on the pending invoices; items are not touched"""
+    rows = db("GET", "approvals", params={"id": "in.(%s)" % ",".join(ids), "select": "id,approval_number,issue_date"})
+    families, outcome, done = {}, {}, 0
+    for a in rows: families.setdefault(base_number(a["approval_number"]), []).append(a)
+    for base, members in families.items():
+        run_row()
+        members.sort(key=lambda a: a["approval_number"].strip() != base)
+        first, log = members[0], []
+        def reopen():
+            if not open_pending(site, first["approval_number"], first["issue_date"]): raise Refused("NOT_PENDING", "not in the pending invoices")
+        for retry in (True, False):
+            try:
+                mark_step("find approval in pending invoices")
+                if not open_pending(site, first["approval_number"], first["issue_date"]) or not invoice_no(site):
+                    status = "NOT_PENDING"; log.append("not in pending invoices: nothing uploaded"); break
+                packs = claim_packs([str(a["id"]) for a in members])
+                if not packs: raise Refused("NO_CLAIM_PAPER", "the app saved no claim paper for this approval")
+                attach_pack(site, packs, reopen, log)
+                status = "ATTACHED"
+            except SessionLost:
+                if retry: login(); continue
+                status = "ATTACH_FAILED"; log.append("the site session was lost twice")
+            except Cancelled: raise
+            except Exception as e:
+                trace(f"APPROVAL attachment failed: reason={reason(e)}")
+                status = "ATTACH_FAILED"; log.append(f"attachment failed: {type(e).__name__}: {e}")
+            break
+        for a in members: job_row(str(a["id"]), mode="attach", status=status, log=log)
+        outcome[status] = outcome.get(status, 0) + 1
+        done += len(members); run_row(done=done)
+        trace(f"APPROVAL RESULT status={status}")
+    return outcome
 
 class PriceConflict(RuntimeError): pass
 APPROVAL = None
@@ -746,7 +839,7 @@ def one(site, family, apply, replace, index, other=False, budget=None, deferred=
         if deferred is not None: deferred.append(left)
         return result("PARTIAL")
     mark_step("attach/verify bill PDFs")
-    try: attached = attach(site, [f"{b[0]}/{b[1]}" for b in bills], log)   # even if an item failed
+    try: attached = attach(site, [f"{b[0]}/{b[1]}" for b in bills], log, [b[0] for b in bills], reopen)   # even if an item failed
     except (Cancelled, SessionLost): raise
     except Exception as e:
         trace(f"APPROVAL attachment failed: reason={reason(e)}")
@@ -769,6 +862,19 @@ def main():
         ACCEPT_SITE_PRICE = mode == "apply" and bool(run.get("allow_price"))
         trace(f"RUN accept_site_price={ACCEPT_SITE_PRICE}")
         run_row(status="RUNNING")
+        if mode == "attach":
+            site = Site()
+            login = lambda: site.login(os.environ["HIO_USER"].strip("\r\n"), os.environ["HIO_PASSWORD"].strip("\r\n"))
+            stage = "logging in to the HIO site"
+            login()
+            stage = "attaching the claim papers"
+            outcome = attach_only(site, [str(i) for i in ids], login)
+            print("finished: attach", outcome)
+            bad = {k: v for k, v in outcome.items() if k != "ATTACHED"}
+            if bad:
+                run_row(status="FAILED", message="Approval results: " + ", ".join(f"{k}={v}" for k, v in sorted(bad.items())), captcha_image=None)
+                sys.exit("some approvals were not attached; see the app")
+            return run_row(status="DONE", captcha_image=None)
         approvals, lines = {}, {}
         for approval_id in ids:                        # read the app before touching the site
             rows = load_lines(approval_id, bool(run.get("allow_other"))) if mode != "sync" else \
