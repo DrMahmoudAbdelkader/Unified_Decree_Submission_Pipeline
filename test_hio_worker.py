@@ -382,4 +382,43 @@ class SpeedAndLimit(unittest.TestCase):
     def test_no_limit(self):
         self.assertEqual(self.run_limit(None)[0], 0)
 
+
+class NewBehaviour(unittest.TestCase):
+    def test_code_the_site_does_not_offer_goes_to_the_other_box_once(self):
+        s, log, idx = FakePortal(), [], {"*complete": (H.time.time(),)}
+        want = H.plan([line(1, "x", 2, 15, True, 999)], other=True)
+        with mock.patch.object(H, "run_row", lambda **k: {}):
+            H.add_missing(s, list(want), want, idx, lambda: None, log, other=True)
+        self.assertEqual(s.services, [[0, "site 999", 2.0, 15.0]])
+        d = H.compare(want, H.align(want, H.on_invoice(s)))
+        self.assertEqual([(r["state"], r["list"], r["code"]) for r in d], [("ok", "O", 0)])   # next run: nothing to add
+
+    def test_no_fallback_when_the_option_is_off(self):
+        s, log = FakePortal(), []
+        want = H.plan([line(1, "x", 2, 15, True, 999)])
+        with mock.patch.object(H, "run_row", lambda **k: {}):
+            H.add_missing(s, list(want), want, {"*complete": (H.time.time(),)}, lambda: None, log)
+        self.assertEqual(s.services, [])
+
+    def test_accepted_price_is_recorded_forced_and_lets_the_item_through(self):
+        calls = []
+        def db(method, path, **kw):
+            calls.append((method, kw.get("json"))); return []
+        with mock.patch.object(H, "db", db), mock.patch.object(H, "APPROVAL", "1"):
+            with mock.patch.object(H, "ACCEPT_SITE_PRICE", False): self.assertFalse(H.record_price("S", 5, "n", 10, 12))
+            with mock.patch.object(H, "ACCEPT_SITE_PRICE", True): self.assertTrue(H.record_price("S", 5, "n", 10, 12))
+        H.ACCEPTED.clear()
+        self.assertEqual([j["status"] for m, j in calls if m == "POST"], ["OPEN", "FORCED"])
+
+    def test_unsaved_bill_period_is_saved_then_the_item_is_sent_again(self):
+        class Unsaved(FakePortal):
+            def _render(self):
+                super()._render()
+                self.page.form.append(H.make_soup(f'<input type="submit" name="{C}btnExcute" value="x">'))
+            def post(self, target="", button=None, arg="", files=None, **ch):
+                if button == "btnExcute": self.dates_saved = True
+                super().post(target, button, arg, files, **ch)
+        s = Unsaved(dates_saved=False); H.add_other(s, "Cap", 2, 5)
+        self.assertEqual([tuple(r) for r in s.services], [(0, "Cap", 2.0, 5.0)])
+
 if __name__ == "__main__": unittest.main()

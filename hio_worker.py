@@ -54,11 +54,16 @@ def mark_step(name):
     CURRENT_STEP = name
     trace(f"STEP begin: {name}")
 
+LAST_BEAT = 0.0     # when the run record was last written; 0 until a real run has written it
+
 def run_row(**change):
     """update the run record (also the heartbeat); stops the run if the user pressed cancel"""
     row = db("GET", "hio_run", params={"id": "eq.1", "select": "*"})[0]
     if row["status"] == "CANCEL" and change.get("status") != "CANCELLED": raise Cancelled()
-    if change: db("PATCH", "hio_run", params={"id": "eq.1"}, json={**change, "updated_at": now()})
+    if change:
+        db("PATCH", "hio_run", params={"id": "eq.1"}, json={**change, "updated_at": now()})
+        global LAST_BEAT
+        LAST_BEAT = time.time()
     return {**row, **change}
 
 def job_row(approval_id, **row):
@@ -270,15 +275,20 @@ def on_invoice(site):
     return out
 
 def align(want, have):
-    """the site may shorten or re-space a typed name: treat the same price and a name that starts the same as one item"""
+    """the site may shorten or re-space a typed name: treat the same price and a name that starts the same as one item.
+    A coded item that went in through the 'other service' box (the site does not offer its code) is matched back to
+    its code by name and price, so it is never added twice; such a row gets a 4th value, True."""
     out = {}
+    alt = {w["alt"]: k for k, w in want.items() if w.get("alt") and k not in have}
     for key, row in have.items():
+        as_other = False
         if key[0] == "O" and key not in want:
-            near = [k for k in want if k[0] == "O" and k[2] == key[2] and len(min(k[1], key[1], key=len)) >= 4
+            near = [k for k in list(want) + list(alt) if k[0] == "O" and k[2] == key[2] and len(min(k[1], key[1], key=len)) >= 4
                     and (k[1].startswith(key[1]) or key[1].startswith(k[1]))]
-            if len(near) == 1: key = near[0]
+            if key not in alt and len(set(near)) == 1: key = near[0]
+            if key not in want and key in alt: key, as_other = alt[key], True
         if key in out: out[key][0] += row[0]
-        else: out[key] = list(row)
+        else: out[key] = list(row) + ([True] if as_other else [])
     return out
 
 def plan(lines, other=False):
@@ -304,7 +314,9 @@ def plan(lines, other=False):
         w = want.setdefault(key, {"qty": 0.0, "value": 0.0, "name": l["hio_item_name"], "category": l["category"], "priced": True})
         w["qty"] += float(l["quantity"]); w["value"] += float(l["quantity"]) * float(l["unit_price"])
         if parts[l["purchase_id"]] > 1: w["priced"] = False      # one app line split into several codes
-    for key, w in want.items(): w["price"] = key[2] if key[0] == "O" else round(w["value"] / w["qty"], 3) if w["priced"] and w["qty"] else None
+    for key, w in want.items():
+        w["price"] = key[2] if key[0] == "O" else round(w["value"] / w["qty"], 3) if w["priced"] and w["qty"] else None
+        if key[0] != "O" and w["price"] and w["qty"] > 0 and norm_name(w["name"]): w["alt"] = other_key(w["name"], w["price"])
     return want
 
 def compare(want, site_items):
@@ -312,8 +324,10 @@ def compare(want, site_items):
     for key in sorted(set(want) | set(site_items)):
         a, b = want.get(key), site_items.get(key)
         state = "missing" if not b else "extra" if not a else "qty" if abs(a["qty"] - b[0]) > 1e-6 else "ok"
-        out.append({"list": key[0], "code": 0 if key[0] == "O" else key[1], "name": a["name"] if a else b[2], "state": state,
-                    "app_qty": a and a["qty"], "app_price": a and a["price"], "site_qty": b and b[0], "site_price": b and b[1]})
+        as_other = bool(b) and len(b) > 3
+        out.append({"list": "O" if as_other else key[0], "code": 0 if as_other or key[0] == "O" else key[1], "name": a["name"] if a else b[2], "state": state,
+                    "app_qty": a and a["qty"], "app_price": a and a["price"], "site_qty": b and b[0], "site_price": b and b[1],
+                    **({"as_other": True} if as_other else {})})
     return out
 
 # ------------------------------------------------------------------ bill period and attachment
@@ -410,6 +424,8 @@ def attach(site, folders, log):
 
 class PriceConflict(RuntimeError): pass
 APPROVAL = None
+ACCEPT_SITE_PRICE = False     # the run option: the user pressed OK on "send even if the price differs"
+ACCEPTED = []                 # what was accepted during the current approval, for its log in the app
 
 def record_price(kind, code, name, app_price, site_price):
     """-> True when a person already approved sending this item at this site price; otherwise it is reported as OPEN"""
@@ -417,11 +433,13 @@ def record_price(kind, code, name, app_price, site_price):
     old = db("GET", "hio_price_conflicts", params=q)
     same = bool(old) and abs(float(old[0]["site_price"]) - site_price) <= 0.01
     if same and old[0]["status"] == "FORCED": return True
-    if not (same and old[0]["status"] == "OPEN"):
+    if ACCEPT_SITE_PRICE or not (same and old[0]["status"] == "OPEN"):
         db("POST", "hio_price_conflicts", params={"on_conflict": "approval_id,list,code"}, headers={"Prefer": "resolution=merge-duplicates"},
            json={"approval_id": APPROVAL, "list": kind, "code": str(code), "item_name": name, "app_price": app_price, "site_price": site_price,
-                 "status": "OPEN", "note": None, "decided_by": None, "decided_at": None, "detected_at": now()})
-    return False
+                 "status": "FORCED" if ACCEPT_SITE_PRICE else "OPEN", "note": "accepted when the run was started" if ACCEPT_SITE_PRICE else None,
+                 "decided_by": None, "decided_at": now() if ACCEPT_SITE_PRICE else None, "detected_at": now()})
+    if ACCEPT_SITE_PRICE: ACCEPTED.append(f"price accepted {code} {name}: site {site_price:g}, purchasing {app_price:g}")
+    return ACCEPT_SITE_PRICE
 
 def check_price(kind, code, name, price, box):
     fixed = number_(box.get("value")) if box and box.get("value") else 0
@@ -438,21 +456,26 @@ def build_index(site, index, need):
     for m in sorted(site.options("radMasterClass"), key=lambda v: v == OTHER_CLASS):     # «اخرى» last: reached only when nothing else has the code
         site.pick("radMasterClass", m)
         for c in list(site.options("drpClassification")):
+            if LAST_BEAT and time.time() - LAST_BEAT > 30: run_row(message=None)   # a long walk: stay alive, obey cancel
             site.pick("drpClassification", c)
             index.update({v: (m, c) for v in site.options("drpservice")})
-            if need and need <= set(index): return
-    index["*complete"] = True
+            if need and need <= set(index): return save_index(index)
+    index["*complete"] = (time.time(),)
+    save_index(index)
 
 INDEX_FILE = os.environ.get("HIO_INDEX_FILE", "")     # portal service tree kept between runs (catalogue codes only)
+COMPLETE_DAYS = 3       # how long "the site does not offer this code" is believed before the tree is read again
+
 def load_index():
     try:
-        with open(INDEX_FILE) as f: return {k: tuple(v) for k, v in json.load(f).items()}
+        with open(INDEX_FILE) as f: index = {k: tuple(v) for k, v in json.load(f).items()}
     except (OSError, ValueError): return {}
+    if "*complete" in index and time.time() - index["*complete"][0] > COMPLETE_DAYS * 86400: del index["*complete"]
+    return index
 
 def save_index(index):
-    keep = {k: v for k, v in index.items() if k != "*complete"}
-    if INDEX_FILE and keep:
-        with open(INDEX_FILE, "w") as f: json.dump(keep, f)
+    if INDEX_FILE and index:
+        with open(INDEX_FILE, "w") as f: json.dump(index, f)
 
 def selected(site, name):
     o = site.page.select_one(f'[name="{C}{name}"] option[selected]')
@@ -468,7 +491,7 @@ def open_class(site, code, m, c):
         site.pick("drpClassification", c)
     return str(code) in site.options("drpservice")
 
-def add_service(site, code, qty, price, index, need=()):
+def add_service(site, code, qty, price, index, need=(), name=None):
     if str(code) not in index and not index.get("*complete"):
         build_index(site, index, {str(code), *map(str, need)})
     if str(code) not in index: raise Refused("SERVICE_NOT_OFFERED", f"service {code} is not offered by the site")
@@ -477,11 +500,11 @@ def add_service(site, code, qty, price, index, need=()):
         if str(code) not in index or not open_class(site, code, *index[str(code)]): raise Refused("SERVICE_NOT_OFFERED", f"service {code} is not offered by the site")
     site.pick("drpservice", str(code))
     box = site.page.select_one(f'[name="{C}txtservicePrice"]')   # editable only when the site has no fixed price
-    check_price("S", code, str(code), price, box)
+    check_price("S", code, name or str(code), price, box)
     extra = {"txtservicePrice": f"{price:g}"} if price and box and not box.has_attr("disabled") and not box.get("value") else {}
     site.post(target="btnAdd", txtServiceID=str(code), txtCount=f"{qty:g}", **extra)
 
-def add_drug(site, code, qty, price, category):
+def add_drug(site, code, qty, price, category, name=None):
     """choose by the drug's code box, as a person does, and save only if the site really selected that drug"""
     def choose():
         site.post(target="txtDrugID", txtDrugID=str(code))
@@ -499,7 +522,7 @@ def add_drug(site, code, qty, price, category):
         return False
     if not find(): raise Refused("DRUG_NOT_FOUND", f"drug {code} was not found on the site")
     box = site.page.select_one(f'[name="{C}txtprice"]')
-    check_price("I", code, str(code), price, box)
+    check_price("I", code, name or str(code), price, box)
     extra = {}
     if box and not box.has_attr("disabled"):          # the site has no fixed price for it
         if not price: raise Refused("DRUG_NO_SINGLE_PRICE", f"drug {code}: the app has no single unit price for it")
@@ -513,8 +536,17 @@ def add_other(site, name, qty, price):
         site.pick("radMasterClass", OTHER_CLASS)
         trace("OTHER SERVICE category selected")
     if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise Refused("OTHER_BOX_MISSING", "the site's 'other service' box is not on the page even with the category «اخرى» selected")
-    site.post(button="btnOthersave", txtOtherserv=name, txtotherCount=f"{qty:g}", txtpriceOther=f"{price:g}")
-    trace(f"OTHER SERVICE posted; portal said {portal_msg(site)}")
+    def send():
+        site.post(button="btnOthersave", txtOtherserv=name, txtotherCount=f"{qty:g}", txtpriceOther=f"{price:g}")
+        trace(f"OTHER SERVICE posted; portal said {portal_msg(site)}")
+    send()
+    if "تواريخ" in site.text("lbmsg"):      # the invoice shows the period but it was never saved: save it, then send again
+        start, end = period(site)
+        if start and end and site.page.select_one(f'[name="{C}btnExcute"]:not([disabled])'):
+            trace("OTHER SERVICE needs the bill period saved; saving it")
+            site.post(target="txtEnd", txtStart=start, txtEnd=end)
+            site.post(button="btnExcute", txtStart=start, txtEnd=end)
+            send()
     if "تواريخ" in site.text("lbmsg"): raise Refused("OTHER_NEEDS_PERIOD", "the site wants the bill period saved first")
 
 KNOWN_MSG = (("تم الاضافة", "ADDED"), ("تواريخ", "DATES_FIRST"), ("تم الحفظ", "SAVED"), ("تم الحذف", "DELETED"))
@@ -527,7 +559,7 @@ def portal_msg(site, *ids):
 
 def label(key): return "other service" if key[0] == "O" else key[1]
 
-def add_missing(site, missing, want, index, reopen, log, budget=None, must=()):
+def add_missing(site, missing, want, index, reopen, log, budget=None, must=(), other=False):
     """budget = [items that may still be added in this run]; keys in must (removed to be re-entered) ignore it.
     Only items that really went in are counted, so items that keep failing cannot block the rest. Returns how many were left."""
     """one item failing or raising a warning must not stop the others: reopen the approval for a clean form"""
@@ -542,21 +574,25 @@ def add_missing(site, missing, want, index, reopen, log, budget=None, must=()):
             left += 1; continue
         trace(f"ITEM begin type={key[0]}" + (f" code={key[1]}" if key[0] in ("S", "I") else ""))     # catalogue codes are public, never a name or a patient
         w, error = want[key], ""
-        for _ in range(2):
-            run_row()                                  # heartbeat and cancel
+        tries, as_other = 2, False
+        while tries:
+            tries -= 1
+            run_row(message=None)                      # heartbeat (a plain read would not move updated_at) and cancel
             try:
                 if dirty: reopen(); dirty = False
                 if key in align(want, on_invoice(site)):
                     trace(f"ITEM already present type={key[0]}")
                     break
-                if key[0] == "O": add_other(site, w["name"], w["qty"], w["price"])
-                elif key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index, need)
-                else: add_drug(site, key[1], w["qty"], w["price"], w["category"])
+                if as_other: add_other(site, re.sub(r"\s+", " ", str(w["name"])).strip(), w["qty"], w["alt"][2])
+                elif key[0] == "O": add_other(site, w["name"], w["qty"], w["price"])
+                elif key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index, need, w["name"])
+                else: add_drug(site, key[1], w["qty"], w["price"], w["category"], w["name"])
                 if site.text("lbAlert"):
                     log.append(f"site warning for {label(key)}: {site.text('lbAlert')}")
                     dirty = True
                 if key in align(want, on_invoice(site)):
-                    trace(f"ITEM added and verified type={key[0]}"); took()
+                    trace(f"ITEM added and verified type={key[0]}" + (" via=other_service" if as_other else "")); took()
+                    if as_other: log.append(f"ADDED AS OTHER SERVICE (the site does not offer code {key[1]}): {w['name']}")
                     break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
                 trace(f"ITEM not verified after portal postback type={key[0]} portal_said={portal_msg(site, 'lbmsgDrug' if key[0] == 'I' else 'lbmsg')} warning={'yes' if site.text('lbAlert') else 'no'}")
@@ -567,7 +603,11 @@ def add_missing(site, missing, want, index, reopen, log, budget=None, must=()):
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
                 trace(f"ITEM exception type={key[0]} reason={reason(e)}")
-                if getattr(e, "code", "") in ("SERVICE_NOT_OFFERED", "DRUG_NO_SINGLE_PRICE"):     # a second try cannot change these
+                if getattr(e, "code", "") in ("SERVICE_NOT_OFFERED", "DRUG_NOT_FOUND") and other and w.get("alt") and not as_other:
+                    trace(f"ITEM code not offered; using the other service box type={key[0]} code={key[1]}")
+                    tries, as_other, dirty = 2, True, True
+                    continue
+                if getattr(e, "code", "") in ("SERVICE_NOT_OFFERED", "DRUG_NOT_FOUND", "DRUG_NO_SINGLE_PRICE"):     # a second try cannot change these
                     log.append(f"NOT ADDED {label(key)} {w['name']}: {error}"); dirty = True; break
             dirty = True
         else:
@@ -621,6 +661,7 @@ def one(site, family, apply, replace, index, other=False, budget=None, deferred=
     """one invoice: the original approval together with its extensions. family = [(approval_id, lines)], original first"""
     global APPROVAL
     APPROVAL = approval_id = family[0][0]
+    ACCEPTED.clear()
     mark_step("build bill periods")
     bills = []
     for member, rows in family:
@@ -630,7 +671,7 @@ def one(site, family, apply, replace, index, other=False, budget=None, deferred=
     lines = [l for b in bills for l in b[3]]
     extensions = [rows[0]["approval_number"].strip() for _, rows in family if base_number(rows[0]["approval_number"]) != rows[0]["approval_number"].strip()]
     mark_step("build expected invoice lines")
-    log = [f"run options: other service {'ON' if other else 'OFF'}, delete {'ON' if replace else 'OFF'}, mode {'apply' if apply else 'check'}"]
+    log = [f"run options: other service {'ON' if other else 'OFF'}, delete {'ON' if replace else 'OFF'}, site price {'ACCEPTED' if ACCEPT_SITE_PRICE else 'REVIEW'}, mode {'apply' if apply else 'check'}"]
     want = plan(lines, other)
     trace(f"PLAN expected invoice rows={len(want)} services={sum(k[0] == 'S' for k in want)} drugs={sum(k[0] == 'I' for k in want)} other_service={sum(k[0] == 'O' for k in want)} family={len(family)}")
     if len(family) > 1: log.append("billed together on the original approval: " + ", ".join(rows[0]["approval_number"] for _, rows in family))
@@ -649,7 +690,7 @@ def one(site, family, apply, replace, index, other=False, budget=None, deferred=
     for d in diff:                                      # lines already on the invoice at another price
         if d["state"] == "ok" and d["list"] != "O" and d["app_price"] and d["site_price"] and abs(d["app_price"] - d["site_price"]) > 0.01:
             if not record_price(d["list"], d["code"], d["name"], d["app_price"], d["site_price"]): log.append(f"PRICE CONFLICT {d['code']} {d['name']}: site {d['site_price']:g}, purchasing {d['app_price']:g}")
-    result = lambda status: {"status": status, "site_state": "PENDING", "invoice_no": inv, "diff": diff, "log": log}
+    result = lambda status: {"status": status, "site_state": "PENDING", "invoice_no": inv, "diff": diff, "log": log + ACCEPTED}
     log.append(f"bill period in app {start} to {end}; on site {' to '.join(period(site))}")
     if not apply: return result("MATCHED" if all(d["state"] == "ok" for d in diff) and period(site) == (start, end) else "CHECKED")
     wrong = [d for d in diff if d["state"] in ("extra", "qty")]
@@ -671,8 +712,8 @@ def one(site, family, apply, replace, index, other=False, budget=None, deferred=
         mark_step("read current lines before adding missing lines")
         have = align(want, on_invoice(site))
         mark_step("add and verify each missing invoice line")
-        must = {k for k in want if k not in have and any((d["list"], d["code"]) == k[:2] for d in wrong)}
-        left = add_missing(site, [k for k in want if k not in have], want, index, reopen, log, budget, must)
+        must = {k for k in want if k not in have and any((d["list"], d["code"]) == k[:2] or d.get("as_other") and d["name"] == want[k]["name"] for d in wrong)}
+        left = add_missing(site, [k for k in want if k not in have], want, index, reopen, log, budget, must, other)
         mark_step("reopen approval after item changes")
         reopen()
         mark_step("final invoice comparison")
@@ -708,6 +749,9 @@ def main():
         mode, ids = run["mode"], run["ids"]
         trace(f"RUN begin mode={mode} approvals={len(ids)} allow_extra={bool(run.get('allow_extra'))} allow_other={bool(run.get('allow_other'))} "
               f"allow_other_column={'present' if 'allow_other' in run else 'MISSING'}")
+        global ACCEPT_SITE_PRICE
+        ACCEPT_SITE_PRICE = mode == "apply" and bool(run.get("allow_price"))
+        trace(f"RUN accept_site_price={ACCEPT_SITE_PRICE}")
         run_row(status="RUNNING")
         approvals, lines = {}, {}
         for approval_id in ids:                        # read the app before touching the site
