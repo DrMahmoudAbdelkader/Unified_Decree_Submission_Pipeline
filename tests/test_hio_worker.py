@@ -421,4 +421,14 @@ class NewBehaviour(unittest.TestCase):
         s = Unsaved(dates_saved=False); H.add_other(s, "Cap", 2, 5)
         self.assertEqual([tuple(r) for r in s.services], [(0, "Cap", 2.0, 5.0)])
 
+    def test_drug_code_that_crashes_the_portal_goes_to_the_other_box_after_a_retry(self):
+        tried = []
+        def crash(*a, **k):
+            tried.append(1); raise H.Refused("DRUG_CODE_CRASHES", "x")
+        s, log = FakePortal(), []
+        want = H.plan([line(1, "x", 1, 5, True, 137, "Drugs")], other=True)
+        with mock.patch.object(H, "run_row", lambda **k: {}), mock.patch.object(H, "add_drug", crash):
+            H.add_missing(s, list(want), want, {}, lambda: None, log, other=True)
+        self.assertEqual((len(tried), s.services), (2, [[0, "site 137", 1.0, 5.0]]))
+
 if __name__ == "__main__": unittest.main()
