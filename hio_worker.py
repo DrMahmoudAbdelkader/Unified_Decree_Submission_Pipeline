@@ -32,6 +32,11 @@ def db(method, path, **kw):
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 
+def trace(message):
+    """Timestamped diagnostic output for the GitHub Actions log; never log payloads."""
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{stamp}] {message}", flush=True)
+
 def run_row(**change):
     """update the run record (also the heartbeat); stops the run if the user pressed cancel"""
     row = db("GET", "hio_run", params={"id": "eq.1", "select": "*"})[0]
@@ -100,6 +105,7 @@ class Site:
                             "Accept-Language": "en-US,en;q=0.9,ar;q=0.8"})
 
     def login(s, user, password):
+        trace("LOGIN begin")
         unreadable, said = 0, []
         for attempt in range(1, LOGIN_ATTEMPTS + 1):
             typed = attempt == LOGIN_ATTEMPTS      # if a typed code fails too, the OCR is not the problem
@@ -120,17 +126,24 @@ class Site:
                          "txtloginName": user, "txtpassword": password, "txtCaptcha": code})
             r = s.h.post(LOGIN_URL, data=form, timeout=60, allow_redirects=True, headers={"Referer": LOGIN_URL, "Origin": ORIGIN})
             r.raise_for_status()
-            if "txtloginName" not in r.text and "ProviderLogin" not in r.url: return
+            if "txtloginName" not in r.text and "ProviderLogin" not in r.url:
+                trace("LOGIN complete")
+                return
+            trace(f"LOGIN attempt {attempt} rejected; portal returned login page")
             label = make_soup(r.text).find(id=re.compile(r"(lbl|Label).*(msg|error|mess)", re.I))
             said.append(f"{attempt} ({'typed' if typed else 'OCR'}): {label.get_text(' ', strip=True) if label else 'no message'}")
             time.sleep(0.5)
         hint = " | a secret starts or ends with a space" if user != user.strip() or password != password.strip() else ""
+        trace("LOGIN failed after configured attempts")
         raise RuntimeError(f"login failed after {LOGIN_ATTEMPTS} attempts. Site said: {'; '.join(said)}{hint}")
 
     # ------------------------------------------------------------ pages
     def _take(s, r):
+        trace(f"HTTP response status={r.status_code} bytes={len(r.content or b'')} content_type={r.headers.get('Content-Type', 'unknown')}")
         r.raise_for_status()
-        if "ProviderLogin" in r.url: raise SessionLost()
+        if "ProviderLogin" in r.url:
+            trace("Portal redirected to login; session is lost")
+            raise SessionLost()
         # ASP.NET UpdatePanel can return an error envelope with HTTP 200, e.g.
         # the real HAR's `0|error|500||`. Never parse that as an empty HTML page:
         # doing so discards the current viewstate/form and makes later actions
@@ -138,6 +151,7 @@ class Site:
         body = r.text or ""
         failure = re.match(r"^\s*0\|error\|(\d+)\|", body)
         if failure:
+            trace(f"PORTAL ERROR: ASP.NET postback returned error {failure.group(1)} (HTTP itself was {r.status_code})")
             raise RuntimeError(
                 f"HIO ASP.NET postback failed (server error {failure.group(1)}); "
                 "the current form was preserved. Reopen the invoice and retry the step."
@@ -147,14 +161,20 @@ class Site:
         # changes, fail closed rather than replacing the page with an empty parse.
         soup = make_soup(body)
         if not soup.find("form") and not soup.find(id=re.compile(r"grd|UpdatePanel", re.I)):
+            trace("PORTAL ERROR: response was neither a full form nor a recognized page fragment")
             raise RuntimeError("HIO returned an unexpected non-page response; current form was preserved")
         s.url, s.page = r.url, soup
-    def get(s, path): s._take(s.h.get(urljoin(BASE, path), timeout=120, headers={"Referer": BASE + "HomeHospital.aspx"}))
+    def get(s, path):
+        trace(f"PORTAL GET begin path={path}")
+        s._take(s.h.get(urljoin(BASE, path), timeout=120, headers={"Referer": BASE + "HomeHospital.aspx"}))
+        trace(f"PORTAL GET complete path={path}")
     def fields(s):
         d = fields_from(s.page)
         for e in s.page.select("input[disabled][name]"): d.pop(e["name"], None)   # as the browser does
         return d
     def post(s, target="", button=None, arg="", files=None, **changes):
+        action = target or (f"button:{button}" if button else "form-post")
+        trace(f"PORTAL POST begin action={action} upload={'yes' if files else 'no'}")
         d = s.fields(); d.update({k if k.startswith("ctl00") else C + k: v for k, v in changes.items()})
         d["__EVENTTARGET"], d["__EVENTARGUMENT"] = (target if target.startswith("ctl00") else C + target) if target else "", arg
         if button:
@@ -162,6 +182,7 @@ class Site:
             if not b: raise RuntimeError(f"button {button} is not on the page")
             d[C + button] = b.get("value", "")
         s._take(s.h.post(s.url, data=d, files=files, timeout=600, headers={"Referer": s.url, "Origin": ORIGIN}))
+        trace(f"PORTAL POST complete action={action}")
     def pick(s, name, value): s.post(target=name, **{name: value})
     def options(s, name):
         return {o.get("value"): o.text.strip() for o in s.page.select(f'[name="{C + name}"] option') if o.get("value") not in (None, "0", "-1")}
@@ -176,12 +197,16 @@ def base_number(number): return re.sub(r"_R\d+$", "", number.strip())
 
 def search(site, page, date_from, date_to):
     """'عرض' for all branches on pending invoices or on new decisions; returns every row with its select position"""
+    trace(f"SEARCH begin page={page} date_from={date_from} date_to={date_to}")
     site.get(page)
     extra = {"txtna": "", "txtsearch": ""} if page.startswith("Request") else {}
     site.post(button="btnview", txtfrom=date_from, txtto=date_to, drpBranch="00000", drpCenter="0", DrPmain="-1", **extra)
-    return site.table("grddecision")
+    rows = site.table("grddecision")
+    trace(f"SEARCH complete page={page} rows={len(rows)}")
+    return rows
 
 def open_pending(site, number, issue_date):
+    trace("INVOICE lookup begin")
     day = dt.date.fromisoformat(issue_date[:10])
     back = 90 if base_number(number) != number else 0       # an extension's base approval is older
     rows = search(site, "PenndingInvoiceAtProvider.aspx", (day - dt.timedelta(days=back)).isoformat(), (day + dt.timedelta(days=1)).isoformat())
@@ -190,7 +215,9 @@ def open_pending(site, number, issue_date):
             site.post(target="grddecision", arg=f"Select${n}")
             if base_number(number) != number and not any(number in r for r in site.table("grdRenewed")):
                 raise RuntimeError("this extension is not listed under its base approval")
+            trace("INVOICE opened from pending list")
             return True
+    trace("INVOICE not found in pending list")
     return False
 
 def invoice_no(site):
@@ -284,12 +311,16 @@ def period(site):
     return (rows[0][1][:10], rows[0][2][:10]) if rows and len(rows[0]) > 2 else ("", "")
 
 def set_period(site, start, end):
-    if period(site) == (start, end): return
+    trace(f"BILL PERIOD verify requested={start}..{end}")
+    if period(site) == (start, end):
+        trace("BILL PERIOD already correct")
+        return
     button = site.page.select_one(f'[name="{C}btnExcute"]')
     if not button or button.has_attr("disabled"): raise RuntimeError("the site does not allow changing the bill period now")
     site.post(target="txtEnd", txtStart=start, txtEnd=end)
     site.post(button="btnExcute", txtStart=start, txtEnd=end)
     if period(site) != (start, end): raise RuntimeError("the site did not save the bill period: " + site.text("lbmsgExcute"))
+    trace("BILL PERIOD saved and verified")
 
 def delete_code(site, kind, code, name="", price=None):
     """delete every row of one code; an 'other service' (kind O, code 0) is found by name and price instead"""
@@ -333,12 +364,20 @@ def stored_pdfs(folder):
     return out
 
 def attach(site, folders, log):
-    if site.table("grdDoc"): log.append("the invoice already has an attachment: nothing uploaded"); return True
+    trace("ATTACHMENT check existing portal attachments")
+    if site.table("grdDoc"):
+        trace("ATTACHMENT already present; skipping upload")
+        log.append("the invoice already has an attachment: nothing uploaded"); return True
     parts = [p for folder in folders for p in stored_pdfs(folder)]
-    if not parts: log.append("items done; no PDF was uploaded in the app for this bill"); return False
+    if not parts:
+        trace("ATTACHMENT no PDFs found in configured storage folders")
+        log.append("items done; no PDF was uploaded in the app for this bill"); return False
+    trace(f"ATTACHMENT preparing merged PDF files={len(parts)}")
     pdf = make_pdf(parts)
+    trace(f"ATTACHMENT upload begin bytes={len(pdf)} document_type=7")
     site.post(button="btnUpload", files={C + "FileUpload1": ("attachment.pdf", pdf, "application/pdf")}, drpDocType="7")
     if not site.table("grdDoc"): raise RuntimeError("the site did not keep the attachment: " + site.text("lbmsg_doc"))
+    trace("ATTACHMENT upload verified in portal grid")
     log.append(f"attached {len(pdf) // 1024} KB PDF")
     return True
 
@@ -412,27 +451,40 @@ def label(key): return "other service" if key[0] == "O" else key[1]
 
 def add_missing(site, missing, want, index, reopen, log):
     """one item failing or raising a warning must not stop the others: reopen the approval for a clean form"""
+    trace(f"ITEMS add_missing begin count={len(missing)}")
     dirty = False
     for key in missing:
+        trace(f"ITEM begin type={key[0]}")
         w, error = want[key], ""
         for _ in range(2):
             run_row()                                  # heartbeat and cancel
             try:
                 if dirty: reopen(); dirty = False
-                if key in align(want, on_invoice(site)): break
+                if key in align(want, on_invoice(site)):
+                    trace(f"ITEM already present type={key[0]}")
+                    break
                 if key[0] == "O": add_other(site, w["name"], w["qty"], w["price"])
                 elif key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index)
                 else: add_drug(site, key[1], w["qty"], w["price"], w["category"])
                 if site.text("lbAlert"):
                     log.append(f"site warning for {label(key)}: {site.text('lbAlert')}")
                     dirty = True
-                if key in align(want, on_invoice(site)): break
+                if key in align(want, on_invoice(site)):
+                    trace(f"ITEM added and verified type={key[0]}")
+                    break
                 error = site.text("lbmsgDrug" if key[0] == "I" else "lbmsg") or "the invoice did not show it"
+                trace(f"ITEM not verified after portal postback type={key[0]}")
             except (Cancelled, SessionLost): raise
-            except PriceConflict as e: log.append(f"PRICE CONFLICT {label(key)} {w['name']}: {e}"); dirty = True; break
-            except Exception as e: error = f"{type(e).__name__}: {e}"
+            except PriceConflict as e:
+                trace(f"ITEM blocked by price conflict type={key[0]}")
+                log.append(f"PRICE CONFLICT {label(key)} {w['name']}: {e}"); dirty = True; break
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                trace(f"ITEM exception type={key[0]} exception={type(e).__name__}")
             dirty = True
-        else: log.append(f"NOT ADDED {label(key)} {w['name']}: {error}")
+        else:
+            trace(f"ITEM failed after retries type={key[0]}")
+            log.append(f"NOT ADDED {label(key)} {w['name']}: {error}")
 
 # ------------------------------------------------------------------ app data
 def load_lines(approval_id, other):
@@ -514,19 +566,23 @@ def one(site, family, apply, replace, index, other=False):
     try:
         set_period(site, start, end)
         for d in wrong:
+            trace(f"INVOICE remove mismatched row type={d['list']}")
             run_row()
             delete_code(site, d["list"], d["code"], d["name"], d["site_price"] if d["site_price"] is not None else d["app_price"])
         have = align(want, on_invoice(site))
         add_missing(site, [k for k in want if k not in have], want, index, reopen, log)
         reopen()
         diff = compare(want, align(want, on_invoice(site)))   # trust only what the invoice shows now
+        trace(f"INVOICE final comparison complete lines={len(diff)} non_ok={sum(d['state'] != 'ok' for d in diff)}")
     except (Cancelled, SessionLost): raise
     except Exception as e:
+        trace(f"APPROVAL failed during invoice edit: exception={type(e).__name__}")
         log.append(f"{type(e).__name__}: {e}")
         return result("FAILED")
     try: attached = attach(site, [f"{b[0]}/{b[1]}" for b in bills], log)   # even if an item failed
     except (Cancelled, SessionLost): raise
     except Exception as e:
+        trace(f"APPROVAL attachment failed: exception={type(e).__name__}")
         log.append(f"attachment failed: {type(e).__name__}: {e}")
         attached = None
     ok = sum(d["state"] == "ok" for d in diff)
@@ -540,6 +596,7 @@ def main():
     stage = "reading the app data"
     try:
         mode, ids = run["mode"], run["ids"]
+        trace(f"RUN begin mode={mode} approvals={len(ids)}")
         run_row(status="RUNNING")
         approvals, lines = {}, {}
         for approval_id in ids:                        # read the app before touching the site
@@ -552,6 +609,7 @@ def main():
         stage = "logging in to the HIO site"
         login()
         stage = "reading the HIO lists" if mode == "sync" else "processing approvals"
+        trace(f"RUN portal session ready; next_stage={stage}")
         if mode == "sync": sync(site, approvals)
         else:
             index, outcome = {}, {}
@@ -576,6 +634,7 @@ def main():
                 done = len(handled & set(approvals))
                 outcome[fields["status"]] = outcome.get(fields["status"], 0) + 1
                 run_row(done=done)
+        trace("RUN completed all approvals")
         run_row(status="DONE", captcha_image=None)
         if mode == "sync": return print("finished: sync (reads the lists only)")
         print("finished:", mode, outcome)             # counts only
@@ -583,6 +642,7 @@ def main():
     except Cancelled:
         run_row(status="CANCELLED", captcha_image=None); print("cancelled")
     except Exception as e:
+        trace(f"RUN failed stage={stage} exception={type(e).__name__}")
         run_row(status="FAILED", message=f"{stage}: {type(e).__name__}: {e}", captcha_image=None)
         # public log: our own fixed texts or an HTTP status, never URLs or page content
         code = getattr(getattr(e, "response", None), "status_code", None)
