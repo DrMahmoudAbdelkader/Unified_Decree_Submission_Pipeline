@@ -25,3 +25,14 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           HIO_USER: ${{ secrets.HIO_USER }}
           HIO_PASSWORD: ${{ secrets.HIO_PASSWORD }}
+      # a job that crashed, timed out or was cancelled must not keep the app locked
+      - name: Release the run lock
+        if: failure() || cancelled()
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          curl -sS --fail-with-body --retry 3 -X PATCH \
+            "$SUPABASE_URL/rest/v1/hio_run?id=eq.1&status=in.(QUEUED,RUNNING,WAITING_CAPTCHA,CANCEL)" \
+            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+            -d '{"status":"FAILED","message":"the workflow stopped before finishing: see the GitHub run","captcha_image":null}'
