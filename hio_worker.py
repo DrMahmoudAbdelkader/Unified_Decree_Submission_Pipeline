@@ -425,13 +425,24 @@ def check_price(kind, code, name, price, box):
     if price and fixed and abs(fixed - price) > 0.01 and not record_price(kind, code, name, price, fixed):
         raise PriceConflict(f"the site enforces {fixed:g} but the purchasing says {price:g}: review it under price conflicts")
 
-def add_service(site, code, qty, price, index):
-    if not index:                                     # walk the site's category tree once
-        for m in list(site.options("radMasterClass")):
-            site.pick("radMasterClass", m)
-            for c in list(site.options("drpClassification")):
-                site.pick("drpClassification", c)
-                index.update({v: (m, c) for v in site.options("drpservice")})
+OTHER_CLASS = "1000"      # main category «اخرى»: the 'other service' box only exists on the page while it is selected
+
+def build_index(site, index, need):
+    """walk the site's category tree; stop as soon as every wanted code is found (the full walk takes minutes).
+    index['*complete'] is set only when the whole tree was read, so a later approval knows whether a missing code is really not offered"""
+    need = {str(c) for c in need}
+    for m in list(site.options("radMasterClass")):
+        if m == OTHER_CLASS: continue                 # holds no catalogue services
+        site.pick("radMasterClass", m)
+        for c in list(site.options("drpClassification")):
+            site.pick("drpClassification", c)
+            index.update({v: (m, c) for v in site.options("drpservice")})
+            if need and need <= set(index): return
+    index["*complete"] = True
+
+def add_service(site, code, qty, price, index, need=()):
+    if str(code) not in index and not index.get("*complete"):
+        build_index(site, index, {str(code), *map(str, need)})
     if str(code) not in index: raise Refused("SERVICE_NOT_OFFERED", f"service {code} is not offered by the site")
     m, c = index[str(code)]
     site.pick("radMasterClass", m); site.pick("drpClassification", c); site.pick("drpservice", str(code))
@@ -467,7 +478,11 @@ def add_drug(site, code, qty, price, category):
 
 def add_other(site, name, qty, price):
     """the portal's 'other service' box: needs the bill dates saved first, then name, count and price"""
-    if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise Refused("OTHER_BOX_MISSING", "the site's 'other service' box is not on the page")
+    if not site.page.select_one(f'[name="{C}txtOtherserv"]'):      # the box is shown only for the main category «اخرى»
+        if OTHER_CLASS not in site.options("radMasterClass"): raise Refused("OTHER_CLASS_MISSING", "the site no longer offers the main category «اخرى»")
+        site.pick("radMasterClass", OTHER_CLASS)
+        trace("OTHER SERVICE category selected")
+    if not site.page.select_one(f'[name="{C}txtOtherserv"]'): raise Refused("OTHER_BOX_MISSING", "the site's 'other service' box is not on the page even with the category «اخرى» selected")
     site.post(button="btnOthersave", txtOtherserv=name, txtotherCount=f"{qty:g}", txtpriceOther=f"{price:g}")
     trace(f"OTHER SERVICE posted; portal said {portal_msg(site)}")
     if "تواريخ" in site.text("lbmsg"): raise Refused("OTHER_NEEDS_PERIOD", "the site wants the bill period saved first")
@@ -486,6 +501,7 @@ def add_missing(site, missing, want, index, reopen, log):
     """one item failing or raising a warning must not stop the others: reopen the approval for a clean form"""
     trace(f"ITEMS add_missing begin count={len(missing)}")
     dirty = False
+    need = {str(k[1]) for k in missing if k[0] == "S"}
     for key in missing:
         trace(f"ITEM begin type={key[0]}")
         w, error = want[key], ""
@@ -497,7 +513,7 @@ def add_missing(site, missing, want, index, reopen, log):
                     trace(f"ITEM already present type={key[0]}")
                     break
                 if key[0] == "O": add_other(site, w["name"], w["qty"], w["price"])
-                elif key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index)
+                elif key[0] == "S": add_service(site, key[1], w["qty"], w["price"], index, need)
                 else: add_drug(site, key[1], w["qty"], w["price"], w["category"])
                 if site.text("lbAlert"):
                     log.append(f"site warning for {label(key)}: {site.text('lbAlert')}")

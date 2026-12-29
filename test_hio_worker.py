@@ -7,10 +7,14 @@ from hio_worker import C, I
 
 
 class FakePortal(H.Site):
-    """renders the page the way the portal does (same ids and names) and reacts to the posts the worker makes"""
-    def __init__(self, dates_saved=True, truncate=None, refuse=()):
+    """renders the page the way the portal does (same ids and names) and reacts to the posts the worker makes.
+    Like the real page, the 'other service' box exists only while the main category «اخرى» (1000) is selected."""
+    TREE = {"11": {"a": ["101", "102"], "b": ["103"]}, "12": {"c": ["104"], "d": ["105"]}, "13": {"e": ["106"]}, "1000": {}}
+
+    def __init__(self, dates_saved=True, truncate=None, refuse=(), has_other_class=True):
         self.services, self.drugs = [], []        # rows: [code, name, qty, price]
-        self.dates_saved, self.truncate, self.refuse = dates_saved, truncate, set(refuse)
+        self.dates_saved, self.truncate, self.refuse, self.has_other_class = dates_saved, truncate, set(refuse), has_other_class
+        self.klass, self.cls = "11", "0"
         self.msg, self.posts, self.url = "", [], "x"
         self._render()
 
@@ -21,17 +25,26 @@ class FakePortal(H.Site):
 
     def _render(self):
         drug = "".join(f'<tr><td></td><td></td><td>{c}</td><td>{n}</td><td>{p:.2f}</td><td>{q:.2f}</td></tr>' for c, n, q, p in self.drugs)
+        classes = list(self.TREE.get(self.klass, {}))
+        masters = "".join(f'<option value="{m}" {"selected" if m == self.klass else ""}>m{m}</option>' for m in (["11", "12", "13", "1000"] if self.has_other_class else ["11", "12", "13"]))
+        cls = '<option value="0">-</option>' + "".join(f'<option value="{c}">{c}</option>' for c in classes)
+        svc = '<option value="0">-</option>' + "".join(f'<option value="{v}">{v}</option>' for v in self.TREE.get(self.klass, {}).get(self.cls, []))
+        other = (f'<input name="{C}txtOtherserv" type="text"><input name="{C}txtotherCount" type="text"><input name="{C}txtpriceOther" type="text">'
+                 f'<input type="submit" name="{C}btnOthersave" value="اضافة">') if self.klass == "1000" else ""
         self.page = H.make_soup(
             f'<form><span id="{I}lbmsg">{self.msg}</span><span id="{I}lbAlert"></span>'
-            f'<input name="{C}txtOtherserv" type="text"><input name="{C}txtotherCount" type="text"><input name="{C}txtpriceOther" type="text">'
-            f'<input type="submit" name="{C}btnOthersave" value="اضافة">{self._grid("grdextraservice", self.services)}'
+            f'<select name="{C}radMasterClass">{masters}</select><select name="{C}drpClassification">{cls}</select><select name="{C}drpservice">{svc}</select>{other}'
+            f'{self._grid("grdextraservice", self.services)}'
             f'<table id="{I}grdExtraDrug"><tr><th></th></tr>{drug}</table>'
             f'<table id="{I}grdInvoice"><tr><td>1</td><td>2026-12-01</td><td>2026-12-01</td></tr></table></form>')
 
     def post(self, target="", button=None, arg="", files=None, **ch):
         self.posts.append((target, button, arg, dict(ch)))
         self.msg = ""
-        if button == "btnOthersave":
+        if target.endswith("radMasterClass"): self.klass, self.cls = ch["radMasterClass"], "0"
+        elif target.endswith("drpClassification"): self.cls = ch["drpClassification"]
+        elif button == "btnOthersave":
+            if self.klass != "1000": raise RuntimeError("button btnOthersave is not on the page")
             if not self.dates_saved: self.msg = "يجب تسجيل تواريخ التنفيذ اولا"
             elif "other" in self.refuse: self.msg = "refused"
             else:
@@ -130,6 +143,53 @@ class Adding(unittest.TestCase):
             return real(site, name, qty, price)
         with mock.patch.object(H, "add_other", flaky): log = self.run_add(s, want)
         self.assertEqual([r[1] for r in s.services], ["Zinc"]); self.assertEqual(len([x for x in log if "NOT ADDED" in x]), 1)
+
+
+class OtherCategory(unittest.TestCase):
+    def test_the_box_is_missing_until_the_main_category_other_is_picked(self):
+        s = FakePortal()
+        self.assertIsNone(s.page.select_one(f'[name="{C}txtOtherserv"]'))          # the state your run was in
+        H.add_other(s, "Cap", 2, 5)
+        self.assertEqual([tuple(r) for r in s.services], [(0, "Cap", 2.0, 5.0)])
+        self.assertEqual(s.posts[0][0].split("$")[-1], "radMasterClass"); self.assertEqual(s.posts[0][3], {"radMasterClass": "1000"})
+
+    def test_already_on_the_category_it_is_not_selected_again(self):
+        s = FakePortal(); s.klass = "1000"; s._render(); H.add_other(s, "Cap", 1, 5)
+        self.assertEqual([p[0] for p in s.posts if p[0]], [])
+
+    def test_site_without_that_category_is_reported_by_its_own_code(self):
+        with self.assertRaises(H.Refused) as c: H.add_other(FakePortal(has_other_class=False), "Cap", 1, 5)
+        self.assertEqual(c.exception.code, "OTHER_CLASS_MISSING")
+
+    def test_other_then_a_catalogue_service_then_other_again(self):
+        s = FakePortal(); H.add_other(s, "A", 1, 1); s.pick("radMasterClass", "11"); H.add_other(s, "B", 1, 2)
+        self.assertEqual([r[1] for r in s.services], ["A", "B"])
+
+
+class ServiceTree(unittest.TestCase):
+    def test_walk_stops_as_soon_as_the_needed_codes_are_found(self):
+        s, idx = FakePortal(), {}
+        H.build_index(s, idx, {"102"})
+        self.assertEqual(idx["102"], ("11", "a")); self.assertNotIn("*complete", idx); self.assertNotIn("106", idx)
+        self.assertLess(len(s.posts), 8)
+
+    def test_a_code_the_site_does_not_offer_reads_the_whole_tree_once(self):
+        s, idx = FakePortal(), {}
+        H.build_index(s, idx, {"999"})
+        self.assertTrue(idx["*complete"]); self.assertEqual(sorted(k for k in idx if k != "*complete"), ["101", "102", "103", "104", "105", "106"])
+        n = len(s.posts)
+        with self.assertRaises(H.Refused) as c: H.add_service(s, 999, 1, 5, idx)
+        self.assertEqual((c.exception.code, len(s.posts)), ("SERVICE_NOT_OFFERED", n))      # no second walk
+
+    def test_a_later_approval_with_other_codes_walks_on_instead_of_failing(self):
+        s, idx = FakePortal(), {}
+        H.build_index(s, idx, {"101"})
+        self.assertNotIn("106", idx)
+        H.build_index(s, idx, {"106"}); self.assertIn("106", idx)
+
+    def test_the_other_category_is_never_walked(self):
+        s, idx = FakePortal(), {}; H.build_index(s, idx, {"999"})
+        self.assertNotIn("1000", [p[3].get("radMasterClass") for p in s.posts])
 
 
 class Deleting(unittest.TestCase):
