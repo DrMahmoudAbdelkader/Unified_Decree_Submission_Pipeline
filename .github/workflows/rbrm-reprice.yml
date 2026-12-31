@@ -1,0 +1,28 @@
+name: Refused bills repricing (started from the app)
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:  {description: 'rbrm_reprice_runs id (set by the app)', required: true}
+      account: {description: 'new or old (set by the app)', required: true, default: new}
+concurrency: rbrm-reprice
+jobs:
+  reprice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      # same logins as the monitor that read these bills
+      SMC_USER: ${{ inputs.account == 'old' && secrets.SMC_OLD_USERNAME || secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+      SMC_PASS: ${{ inputs.account == 'old' && secrets.SMC_OLD_PASSWORD || secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+      SMC_BASE_URL: ${{ inputs.account == 'old' && secrets.SMC_OLD_BASE_URL || '' }}
+      SMC_BASE_DIR: /tmp/smc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install pandas openpyxl requests beautifulsoup4
+      - run: python rbrm_reprice_run.py
+      - if: failure() || cancelled()
+        run: python rbrm_reprice_run.py --abort
