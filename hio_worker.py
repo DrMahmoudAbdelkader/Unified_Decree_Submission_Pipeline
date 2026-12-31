@@ -447,20 +447,21 @@ def claim_packs(ids):
     return [(i, names[-1]) for i, names in found if names]
 
 def upload(site, parts, reopen, log, done=0, on_sent=lambda n: None):
-    """one file after another under the two allowed labels, believing only the site's attachment grid"""
-    most = int(os.environ.get("HIO_MAX_PARTS") or 3)     # in a hand test the site stopped answering after a few uploads
-    if len(parts) > most: raise Refused("TOO_MANY_PARTS", f"the papers need {len(parts)} files, the limit is {most}: print less for this approval")
+    """one file after another under the same label; a stalled upload is retried, and only the site's grid is believed"""
+    most = int(os.environ.get("HIO_MAX_PARTS") or 10)
+    if len(parts) > most: raise Refused("TOO_MANY_PARTS", f"the papers need {len(parts)} files, the limit is {most}")
     for n in range(done, len(parts)):
-        run_row()
-        before = len(site.table("grdDoc"))
-        trace(f"ATTACHMENT upload begin part={n + 1}/{len(parts)} bytes={len(parts[n])} document_type={ATTACH_LABELS[n % 2]}")
-        site.timeout = (30, 150)                          # a stuck upload never answers
-        try: site.post(button="btnUpload", files={C + "FileUpload1": (f"attachment-{n + 1}.pdf", parts[n], "application/pdf")}, drpDocType=ATTACH_LABELS[n % 2])
-        except requests.exceptions.RequestException:
-            trace("ATTACHMENT upload got no answer; reading the invoice again"); reopen()
-        finally: site.timeout = 600
-        if len(site.table("grdDoc")) <= before:
-            raise Refused("ATTACH_NOT_KEPT", f"the site did not keep file {n + 1} of {len(parts)}: {site.text('lbmsg_doc')}")
+        for attempt in (1, 2, 3):
+            run_row()
+            before = len(site.table("grdDoc"))
+            trace(f"ATTACHMENT upload part={n + 1}/{len(parts)} bytes={len(parts[n])} attempt={attempt}")
+            site.timeout = (30, 120)
+            try: site.post(button="btnUpload", files={C + "FileUpload1": (f"attachment-{n + 1}.pdf", parts[n], "application/pdf")}, drpDocType=ATTACH_LABELS[0])
+            except requests.exceptions.RequestException:
+                trace("ATTACHMENT upload got no answer; reading the invoice again"); reopen()
+            finally: site.timeout = 600
+            if len(site.table("grdDoc")) > before: break
+        else: raise Refused("ATTACH_NOT_KEPT", f"the site did not keep file {n + 1} of {len(parts)}: {site.text('lbmsg_doc')}")
         on_sent(n + 1)
         log.append(f"attached file {n + 1} of {len(parts)} ({len(parts[n]) // 1024} KB)")
 
@@ -524,6 +525,55 @@ def attach_only(site, ids, login):
         outcome[status] = outcome.get(status, 0) + 1
         done += len(members); run_row(done=done)
         trace(f"APPROVAL RESULT status={status}")
+    return outcome
+
+def snapshot(site):
+    """what the pending invoice holds right now"""
+    start, end = period(site)
+    return {"invoice_no": invoice_no(site), "period": [str(start), str(end)], "docs": site.table("grdDoc"),
+            "items": sorted([[k[0], str(k[1]), v[2], v[0], v[1]] for k, v in on_invoice(site).items()])}
+
+def review(site, ids, submit, login):
+    """'inspect' saves what the site holds; 'submit' sends the invoice to the reviewer only if it still equals what was reviewed"""
+    rows = db("GET", "approvals", params={"id": "in.(%s)" % ",".join(ids), "select": "id,approval_number,issue_date"})
+    families, outcome, done = {}, {}, 0
+    for a in rows: families.setdefault(base_number(a["approval_number"]), []).append(a)
+    for base, members in families.items():
+        run_row()
+        members.sort(key=lambda a: a["approval_number"].strip() != base)
+        first, log = members[0], []
+        for retry in (True, False):
+            try:
+                find = lambda: open_pending(site, first["approval_number"], first["issue_date"]) and invoice_no(site)
+                if not find(): status = "NOT_PENDING"; log.append("not in the pending invoices"); break
+                now_ = snapshot(site)
+                if submit:
+                    seen = f"{first['id']}/site.json"
+                    old = storage("GET", "hio-docs/" + seen).json() if "site.json" in file_names(str(first["id"])) else None
+                    if not old or any(old[k] != now_[k] for k in ("invoice_no", "period", "items", "docs")):
+                        status = "CHANGED"; log.append("NOT sent: the invoice differs from what was reviewed (or was never read). Read it again, then submit.")
+                    elif not now_["items"] or not now_["docs"]:
+                        status = "NOT_READY"; log.append("NOT sent: the invoice has no items or no attachment")
+                    else:
+                        mark_step("send invoice to reviewer")
+                        site.post(button="btnSubmit")
+                        status = "SUBMIT_UNCONFIRMED" if find() else "SUBMITTED"
+                        log.append("sent to the reviewer" if status == "SUBMITTED" else "pressed send but the invoice is still pending: check the site")
+                else: status = "READ"
+                now_.update(read_at=now(), status=status)
+                for a in members:
+                    storage("POST", f"hio-docs/{a['id']}/site.json", headers={"Content-Type": "application/json", "x-upsert": "true"}, data=json.dumps(now_))
+            except SessionLost:
+                if retry and not submit: login(); continue
+                status = "FAILED"; log.append("the site session was lost: check the site before retrying")
+            except Cancelled: raise
+            except Exception as e:
+                trace(f"APPROVAL review failed: reason={reason(e)}"); status = "FAILED"; log.append(f"{type(e).__name__}: {e}")
+            break
+        if status != "READ":                       # a plain read must not overwrite the job's comparison and status
+            for a in members: job_row(str(a["id"]), mode="submit" if submit else "inspect", status=status, log=log)
+        outcome[status] = outcome.get(status, 0) + 1
+        done += len(members); run_row(done=done)
     return outcome
 
 class PriceConflict(RuntimeError): pass
@@ -862,6 +912,15 @@ def main():
         ACCEPT_SITE_PRICE = mode == "apply" and bool(run.get("allow_price"))
         trace(f"RUN accept_site_price={ACCEPT_SITE_PRICE}")
         run_row(status="RUNNING")
+        if mode in ("inspect", "submit"):
+            site = Site()
+            login = lambda: site.login(os.environ["HIO_USER"].strip("\r\n"), os.environ["HIO_PASSWORD"].strip("\r\n"))
+            stage = "logging in to the HIO site"
+            login()
+            stage = "reviewing invoices"
+            outcome = review(site, [str(i) for i in ids], mode == "submit", login)
+            print("finished:", mode, outcome)
+            return run_row(status="DONE", captcha_image=None, message=", ".join(f"{k}={v}" for k, v in sorted(outcome.items())))
         if mode == "attach":
             site = Site()
             login = lambda: site.login(os.environ["HIO_USER"].strip("\r\n"), os.environ["HIO_PASSWORD"].strip("\r\n"))
