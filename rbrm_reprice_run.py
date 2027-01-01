@@ -12,6 +12,8 @@ PARALLEL (the workflow's three jobs; every mode works on the SAME rbrm_reprice_*
 Progress is never a per-shard counter: it is always RECOUNTED from rbrm_reprice_bills, so any number of shards can report at once."""
 import contextlib, csv, datetime as dt, io, json, logging, math, os, sys, time
 import requests
+import re
+import rbrm_core as C
 
 if not os.environ.get('SMC_BASE_URL'): os.environ.pop('SMC_BASE_URL', None)     # an unset secret arrives as ''
 
@@ -79,6 +81,85 @@ def items_of(job, nid, lines):
                           qty=int(qty), cur=cur, new=new, warn=''))
     if not out: raise ValueError('no lines above the 2017 list')
     return out
+
+
+CATALOG = {}      # normalised name -> {'code', 'price_2017'}: the 2017 list, used only to EXPLAIN bills that have no recorded line
+
+
+def need_migration(db):
+    """the worker now stores a reason on every attempt: stop at once, with a clear message, if the SQL has not been run yet"""
+    try: db.get('rbrm_reprice_bills?select=reason_code,reason_detail&limit=1')
+    except Exception: raise RuntimeError('run rbrm_reprice_investigation.sql in the Supabase SQL editor first (the reason columns are missing)')
+
+
+def load_catalog(db):
+    try:
+        rows = db.get_all('rbrm_catalog?select=service_code,name_ar,price_2017&order=service_code')
+        CATALOG.clear()
+        CATALOG.update(C.catalog([{'code': r['service_code'], 'name': r['name_ar'], 'price_2017': float(r['price_2017'])} for r in rows]))
+        print(f'{len(CATALOG)} 2017-list name(s) loaded', flush=True)
+    except Exception as e:
+        print('2017 list not loaded:', type(e).__name__, flush=True)
+
+
+def reason_of(rows, warning=False):
+    """-> (reason_code, {status: lines}) from the script's line results: the ONE short answer to "why is this bill not repriced?" """
+    counts = {}
+    for r in rows: counts[r['Status']] = counts.get(r['Status'], 0) + 1
+    if warning: return 'CHANGED_SINCE_RECORDED', counts
+    issues = [(counts[k], -i, code) for i, (k, code) in enumerate(((R.S_AMBIGUOUS, 'AMBIGUOUS_NAME'), (R.S_NOT_FOUND, 'ITEM_NOT_FOUND'), (R.S_MISMATCH, 'PRICE_MISMATCH'),
+                                                                   (R.S_FAILED, 'EDIT_FAILED'), (R.S_UNVERIFIED, 'NOT_VERIFIED'))) if counts.get(k)]
+    if issues: return max(issues)[2], counts
+    if counts.get(R.S_ALREADY) and not counts.get(R.S_DRY) and not counts.get(R.S_OK): return 'ALREADY_AT_NEW_PRICE', counts
+    if counts.get(R.S_OK): return 'REPRICED', counts
+    if counts.get(R.S_DRY): return 'READY', counts
+    return 'NO_RESULT', counts
+
+
+def variance(job, before, after):
+    """what the app recorded as the drop vs the drop the site really shows (both are stored so a difference can be investigated)"""
+    out = {}
+    if job.get('expected_before') is not None and job.get('expected_after') is not None: out['recorded_drop'] = round(float(job['expected_before']) - float(job['expected_after']), 2)
+    if before is not None and after is not None: out['actual_drop'] = round(float(before) - float(after), 2)
+    return out
+
+
+def iso_date(t):
+    m = re.search(r'(\d{1,2})[/-](\d{1,2})[/-](\d{4})', str(t or ''))
+    if m: return f'{m[3]}-{int(m[2]):02d}-{int(m[1]):02d}'
+    m = re.match(r'\d{4}-\d{2}-\d{2}', str(t or ''))
+    return m[0] if m else None
+
+
+def diagnose(db, job, head, where, site_rows, why):
+    """A bill the monitor lists as refused-for-price, but with NO recorded line above the 2017 list: read-only look at what the site really shows,
+    each line judged against the 2017 list, so the real cause is visible (stored as phase 'diagnose'; nothing is edited)."""
+    lines, counts = [], {}
+    for i, s in enumerate(site_rows, 1):
+        m = re.match(r'\s*(\d+(?:\.\d+)?)', str(s.qty_text or '')); qty = float(m[1]) if m and float(m[1]) > 0 else 1.0
+        cost = num(s.cost) if s.cost == s.cost else None
+        e = CATALOG.get(C.norm(s.name, False))
+        if not CATALOG: verdict = 'LIST_NOT_LOADED'
+        elif not e: verdict = 'NOT_IN_2017_LIST'
+        elif cost is not None and cost / qty > e['price_2017'] + C.TOL / qty: verdict = 'ABOVE_2017_LIST'
+        else: verdict = 'AT_OR_BELOW_2017_LIST'
+        counts[verdict] = counts.get(verdict, 0) + 1
+        lines.append({'bill_id': job['id'], 'run_id': job.get('run_id'), 'phase': 'diagnose', 'receipt_id': str(job['receipt_id']), 'line_no': i, 'site_line_id': str(s.pid),
+                      'item_code': e['code'] if e else None, 'item_name': s.name, 'site_item_name': s.name, 'dispensing_date': iso_date(s.date), 'qty': qty,
+                      'cost_before': cost, 'cost_after': round(qty * e['price_2017'], 2) if e and verdict == 'ABOVE_2017_LIST' else cost,
+                      'expected_before': cost, 'expected_after': round(qty * e['price_2017'], 2) if e else None, 'status': verdict,
+                      'detail': f"2017={e['price_2017']:g}" if e else 'not in the 2017 list'})
+    if not site_rows: code = 'SITE_BILL_EMPTY'
+    elif not CATALOG: code = 'NO_LINES_RECORDED'
+    elif counts.get('ABOVE_2017_LIST'): code = 'ABOVE_LIST_NOT_RECORDED'
+    elif counts.get('NOT_IN_2017_LIST'): code = 'ITEMS_NOT_IN_2017_LIST'
+    else: code = 'ALREADY_AT_OR_BELOW_LIST'
+    db.delete(f"rbrm_reprice_lines?bill_id=eq.{job['id']}&phase=eq.diagnose")
+    if lines: db.post('rbrm_reprice_lines', lines)
+    total = round(sum(l['cost_before'] or 0 for l in lines), 2)
+    db.patch(where, {**head, 'status': 'SKIPPED', 'reason_code': code, 'reason_detail': {'lines': counts, 'note': why}, 'lines_expected': 0, 'lines_issues': 0,
+                     'value_before': total if lines else None, 'message': f"{code}: " + ', '.join(f'{k}={v}' for k, v in sorted(counts.items())), 'apply_requested': False, 'preview_at': now()})
+    return 'SKIPPED'
 
 
 def load_code_names(db):
@@ -169,14 +250,17 @@ def one(db, job, run_id, apply):
     site = bill.get('site') or {}
     head = {'submitted_at': str(site.get('registered_at') or '')[:10] or None, 'list_value': num(str(site.get('value') or '').replace(',', ''))}
 
-    def stop(status, message):
-        db.patch(where, {**head, 'status': status, 'message': message, 'apply_requested': False}); return status
+    def stop(status, message, reason=None, detail=None):
+        db.patch(where, {**head, 'status': status, 'message': message, 'apply_requested': False, 'reason_code': reason, 'reason_detail': detail}); return status
 
-    if bill.get('state') != 'OUTSTANDING': return stop('SKIPPED', 'لم تعد الفاتورة تحتاج إعادة تسعير')
+    if bill.get('state') != 'OUTSTANDING': return stop('SKIPPED', 'لم تعد الفاتورة تحتاج إعادة تسعير', 'NOT_OUTSTANDING')
     try:
         items = items_of(job, str(bill.get('national_id') or ''), PRE['lines'].pop(rid, None) or db.get(f'rbrm_lines?receipt_id=eq.{rid}&order=line_no'))
     except ValueError as e:
-        return stop('SKIPPED', str(e))
+        if not str(e).startswith('no lines'): return stop('SKIPPED', str(e), 'UNUSABLE_LINE', {'note': str(e)})
+        try: seen = quiet(R.fetch_bill_page, decree, rid)
+        except Exception as ex: return stop('SKIPPED', str(e), 'NO_LINES_RECORDED', {'note': str(e), 'site_read_failed': type(ex).__name__})
+        return diagnose(db, job, head, where, seen, str(e))
     first_read = quiet(R.fetch_bill_page, decree, rid)
     before = to_snapshot(first_read)
     items = apply_rules(items, first_read, decree, rid, str(bill.get('national_id') or ''))
@@ -204,8 +288,9 @@ def one(db, job, run_id, apply):
         result = summary.get('Bill_Result') or ''
         drop = sum((l['cost_before'] or 0) - (l['cost_after'] or 0) for l in lines if l['status'] == R.S_DRY)
         status = 'PREVIEWED' if count(R.S_DRY) else 'SKIPPED'
-        db.patch(where, {**head, 'result': result, 'lines_expected': len(items), 'lines_issues': issues, 'value_before': total, 'status': status,
-                         'message': warning or (f'{result}: {issues} issue(s)' if issues else result), 'apply_requested': False,
+        code, counts = reason_of(rows, bool(warning)); why = {'lines': counts, **variance(job, total, num(total - drop))}
+        db.patch(where, {**head, 'reason_code': code, 'reason_detail': why, 'result': result, 'lines_expected': len(items), 'lines_issues': issues, 'value_before': total, 'status': status,
+                         'message': warning or ('ALREADY_AT_NEW_PRICE: كل البنود بالموقع بالسعر الجديد بالفعل - لا حاجة للتعديل (حدّث حالة الفاتورة)' if code == 'ALREADY_AT_NEW_PRICE' else f'{result}: {issues} issue(s)' if issues else result), 'apply_requested': False,
                          'lines_repriced': count(R.S_DRY), 'value_after': num(total - drop), 'preview': {'lines': before}, 'preview_at': now()})
         return status
 
@@ -223,8 +308,10 @@ def one(db, job, run_id, apply):
         # the site script also reprices a line whose site price is NOT the recorded one when name, date and quantity match (NAME_FORCED):
         # for a bill nobody reviewed that is exactly "something changed", so it counts as different too
         odd = [r for r in rows if r['Status'] not in (R.S_DRY, R.S_ALREADY) or (r['Status'] == R.S_DRY and not same(r))]
-        if odd or not count(R.S_DRY):
-            return save_preview(rows, summary, count, lines, f'⚠ لم تُنفَّذ ({why}): {len(odd) or len(rows)} بند يختلف عما سجله التطبيق - لم يُعدَّل شيء، وهذه معاينتها الفعلية للمراجعة')
+        if not odd and not count(R.S_DRY):       # nothing to edit and nothing odd: the site already shows the new prices - not a warning, just a fact
+            return save_preview(rows, summary, count, lines)
+        if odd:
+            return save_preview(rows, summary, count, lines, f'⚠ لم تُنفَّذ ({why}): {len(odd)} بند يختلف عما سجله التطبيق - لم يُعدَّل شيء، وهذه معاينتها الفعلية للمراجعة')
         first_read = None                                              # the edit below reads the bill again, fresh
 
     rows, summary, count, lines = one_pass(first_read)
@@ -237,11 +324,14 @@ def one(db, job, run_id, apply):
     patch = {**head, 'result': result, 'lines_expected': len(items), 'lines_issues': issues, 'value_before': total,
              'message': f'{result}: {issues} issue(s)' if issues else result}
     ok = count(R.S_OK)
+    code, counts = reason_of(rows)
+    patch.update(reason_code='UNEXPECTED_CHANGES' if summary.get('Unexpected_Changes') else code)
     if summary.get('Unexpected_Changes') or count(R.S_UNVERIFIED): status = 'CHECK'
     elif ok: status = 'PARTIAL' if issues else 'DONE'
     else: status = 'FAILED' if count(R.S_FAILED) or not rows else 'SKIPPED'
     after = num(summary.get('Site_Lines_Total_After'))
     patch.update(status=status, lines_repriced=ok, value_after=total if after is None else after, done_at=now(), apply_requested=False)
+    patch['reason_detail'] = {'lines': counts, **variance(job, total, patch['value_after'])}
     if status in ('DONE', 'PARTIAL'):      # a second pass on a partly done bill replaces the first, keeping its original "before"
         old = db.get(f"rbrm_reprice_bills?select=id,value_before,lines_repriced&receipt_id=eq.{rid}&status=eq.PARTIAL&id=neq.{job['id']}&order=id")
         if old:
@@ -296,7 +386,7 @@ def work(db, run_id, jobs, apply, progress=None):
     if R is None: raise RuntimeError('the site libraries are not installed: ' + NO_SITE_LIBS)
     R.DRY_RUN = not apply
     quiet(R.init_session, None, None, not apply)
-    load_code_names(db); load_name_rules(db)
+    need_migration(db); load_code_names(db); load_name_rules(db); load_catalog(db)
     if not quiet(R.login): raise RuntimeError('SMC login failed')
     stats, streak = {}, 0
     print(f"{len(jobs)} bill(s), {'APPLY' if apply else 'PREVIEW'}", flush=True)
@@ -372,7 +462,7 @@ def run(db, run_id):
     jobs = db.get(f'rbrm_reprice_bills?select=*&run_id=eq.{run_id}&{wanted}&order=id')
     R.DRY_RUN = not apply
     quiet(R.init_session, None, None, not apply)
-    load_code_names(db); load_name_rules(db)
+    need_migration(db); load_code_names(db); load_name_rules(db); load_catalog(db)
     if not quiet(R.login): raise RuntimeError('SMC login failed')
     stats, streak = {}, 0
     print(f"run {run_id}: {len(jobs)} bill(s), {'APPLY' if apply else 'PREVIEW'}", flush=True)
