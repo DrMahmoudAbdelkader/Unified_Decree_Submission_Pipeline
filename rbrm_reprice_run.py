@@ -131,34 +131,37 @@ def iso_date(t):
     return m[0] if m else None
 
 
-def diagnose(db, job, head, where, site_rows, why):
-    """A bill the monitor lists as refused-for-price, but with NO recorded line above the 2017 list: read-only look at what the site really shows,
-    each line judged against the 2017 list, so the real cause is visible (stored as phase 'diagnose'; nothing is edited)."""
+def diagnose(db, job, head, where, site_rows, why, monitor_items, checked_at):
+    """A bill the monitor lists as refused-for-price, but with NO recorded line above the 2017 list. Read-only: nothing is edited.
+    The 2017 list is in ARABIC (the receipts portal's names, which is what the monitor read and stored in rbrm_bills.site.items), while the decree
+    portal page shows English names - so the lines are judged from the monitor's items (exactly what made the monitor call the bill outstanding),
+    and the decree page is used only for what the site shows NOW (line count and total)."""
     lines, counts = [], {}
-    for i, s in enumerate(site_rows, 1):
-        m = re.match(r'\s*(\d+(?:\.\d+)?)', str(s.qty_text or '')); qty = float(m[1]) if m and float(m[1]) > 0 else 1.0
-        cost = num(s.cost) if s.cost == s.cost else None
-        e = CATALOG.get(C.norm(s.name, False))
+    for i, it in enumerate(monitor_items, 1):
+        try: total = float(it.get('Price')); qty = float(it.get('Quantity')) or 1.0
+        except (TypeError, ValueError): continue
+        e = CATALOG.get(C.norm(it.get('Item_Name') or '', False))
         if not CATALOG: verdict = 'LIST_NOT_LOADED'
         elif not e: verdict = 'NOT_IN_2017_LIST'
-        elif cost is not None and cost / qty > e['price_2017'] + C.TOL / qty: verdict = 'ABOVE_2017_LIST'
+        elif total / qty > e['price_2017'] + C.TOL / qty: verdict = 'ABOVE_2017_LIST'
         else: verdict = 'AT_OR_BELOW_2017_LIST'
         counts[verdict] = counts.get(verdict, 0) + 1
-        lines.append({'bill_id': job['id'], 'run_id': job.get('run_id'), 'phase': 'diagnose', 'receipt_id': str(job['receipt_id']), 'line_no': i, 'site_line_id': str(s.pid),
-                      'item_code': e['code'] if e else None, 'item_name': s.name, 'site_item_name': s.name, 'dispensing_date': iso_date(s.date), 'qty': qty,
-                      'cost_before': cost, 'cost_after': round(qty * e['price_2017'], 2) if e and verdict == 'ABOVE_2017_LIST' else cost,
-                      'expected_before': cost, 'expected_after': round(qty * e['price_2017'], 2) if e else None, 'status': verdict,
-                      'detail': f"2017={e['price_2017']:g}" if e else 'not in the 2017 list'})
-    if not site_rows: code = 'SITE_BILL_EMPTY'
+        lines.append({'bill_id': job['id'], 'run_id': job.get('run_id'), 'phase': 'diagnose', 'receipt_id': str(job['receipt_id']), 'line_no': i, 'item_code': e['code'] if e else None,
+                      'item_name': it.get('Item_Name'), 'dispensing_date': iso_date(it.get('Dispensing_Date')), 'qty': qty, 'cost_before': round(total, 2),
+                      'cost_after': round(qty * e['price_2017'], 2) if e and verdict == 'ABOVE_2017_LIST' else round(total, 2),
+                      'expected_before': round(total, 2), 'expected_after': round(qty * e['price_2017'], 2) if e else None, 'status': verdict,
+                      'detail': (f"2017 list price {e['price_2017']:g}" if e else 'not in the 2017 list') + ' · as read by the monitor'})
+    if not monitor_items: code = 'MONITOR_HAS_NO_ITEMS'
     elif not CATALOG: code = 'NO_LINES_RECORDED'
     elif counts.get('ABOVE_2017_LIST'): code = 'ABOVE_LIST_NOT_RECORDED'
     elif counts.get('NOT_IN_2017_LIST'): code = 'ITEMS_NOT_IN_2017_LIST'
     else: code = 'ALREADY_AT_OR_BELOW_LIST'
+    live = round(sum(num(s.cost) or 0 for s in site_rows if s.cost == s.cost), 2) if site_rows else None
     db.delete(f"rbrm_reprice_lines?bill_id=eq.{job['id']}&phase=eq.diagnose")
     if lines: db.post('rbrm_reprice_lines', lines)
-    total = round(sum(l['cost_before'] or 0 for l in lines), 2)
-    db.patch(where, {**head, 'status': 'SKIPPED', 'reason_code': code, 'reason_detail': {'lines': counts, 'note': why}, 'lines_expected': 0, 'lines_issues': 0,
-                     'value_before': total if lines else None, 'message': f"{code}: " + ', '.join(f'{k}={v}' for k, v in sorted(counts.items())), 'apply_requested': False, 'preview_at': now()})
+    db.patch(where, {**head, 'status': 'SKIPPED', 'reason_code': code, 'lines_expected': 0, 'lines_issues': 0, 'value_before': live, 'value_after': live,
+                     'reason_detail': {'lines': counts, 'live_lines': len(site_rows or []), 'monitor_items': len(monitor_items), 'monitor_checked_at': checked_at, 'note': why},
+                     'message': f"{code}: " + ', '.join(f'{k}={v}' for k, v in sorted(counts.items())), 'apply_requested': False, 'preview_at': now()})
     return 'SKIPPED'
 
 
@@ -233,7 +236,7 @@ PRE = {'bills': {}, 'lines': {}}       # read in blocks of 100 bills per session
 def prefetch(db, jobs):
     for k in range(0, len(jobs), 100):
         ids = ','.join(str(j['receipt_id']) for j in jobs[k:k + 100])
-        for b in db.get(f'rbrm_bills?select=receipt_id,state,national_id,value_2023,value_2017,site&receipt_id=in.({ids})'): PRE['bills'][str(b['receipt_id'])] = b
+        for b in db.get(f'rbrm_bills?select=receipt_id,state,national_id,value_2023,value_2017,checked_at,site&receipt_id=in.({ids})'): PRE['bills'][str(b['receipt_id'])] = b
         for l in db.get_all(f'rbrm_lines?select=*&receipt_id=in.({ids})&order=receipt_id,line_no'): PRE['lines'].setdefault(str(l['receipt_id']), []).append(l)
 
 
@@ -246,7 +249,7 @@ def one(db, job, run_id, apply):
              can be investigated and applied afterwards."""
     rid, decree = str(job['receipt_id']), str(job['decree_number'])
     where = f"rbrm_reprice_bills?id=eq.{job['id']}"
-    bill = PRE['bills'].pop(rid, None) or (db.get(f'rbrm_bills?select=state,national_id,value_2023,value_2017,site&receipt_id=eq.{rid}') or [{}])[0]
+    bill = PRE['bills'].pop(rid, None) or (db.get(f'rbrm_bills?select=state,national_id,value_2023,value_2017,checked_at,site&receipt_id=eq.{rid}') or [{}])[0]
     site = bill.get('site') or {}
     head = {'submitted_at': str(site.get('registered_at') or '')[:10] or None, 'list_value': num(str(site.get('value') or '').replace(',', ''))}
 
@@ -259,8 +262,8 @@ def one(db, job, run_id, apply):
     except ValueError as e:
         if not str(e).startswith('no lines'): return stop('SKIPPED', str(e), 'UNUSABLE_LINE', {'note': str(e)})
         try: seen = quiet(R.fetch_bill_page, decree, rid)
-        except Exception as ex: return stop('SKIPPED', str(e), 'NO_LINES_RECORDED', {'note': str(e), 'site_read_failed': type(ex).__name__})
-        return diagnose(db, job, head, where, seen, str(e))
+        except Exception: seen = []                    # the live read is only extra information
+        return diagnose(db, job, head, where, seen, str(e), site.get('items') or [], bill.get('checked_at'))
     first_read = quiet(R.fetch_bill_page, decree, rid)
     before = to_snapshot(first_read)
     items = apply_rules(items, first_read, decree, rid, str(bill.get('national_id') or ''))
