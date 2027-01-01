@@ -13,6 +13,7 @@ class DB:
             if op == 'neq': out = [r for r in out if str(r.get(k)) != val]
         return name, out
     def get(s, p): return [dict(r) for r in s.rows(p)[1]]
+    def get_all(s, p): return s.get(p.split('&limit')[0])
     def patch(s, p, b):
         for r in s.rows(p)[1]: r.update(b)
     def post(s, p, rows): s.t[p] += rows
@@ -92,5 +93,63 @@ class Direct(unittest.TestCase):
         self.bill('10').update(run_id=1, apply_requested=True)                                                           # the person investigated and applies it again
         self.assertEqual(self.run_it(), {'DONE': 1})
         self.assertEqual(self.cost['10']['7'], 100.0)
+
+
+class Names(unittest.TestCase):
+    """two tests with the SAME site price and different new prices cannot be told apart without the code -> site name pairs"""
+    def go(self, pairs):
+        cost = {'7': 150.0, '8': 150.0}
+        page = lambda d, r: [R.SiteRow('7', 'SGOT,SGPT', '1', cost['7'], '2026-03-01'), R.SiteRow('8', 'Uric acid', '1', cost['8'], '2026-03-01')]
+        def edit(d, r, m):
+            if not R.DRY_RUN: cost[m.site.pid] = m.item.new_total
+            return True, 'ok', ''
+        ln = lambda no, code, name, new: {'receipt_id': '9', 'line_no': no, 'qty': 1, 'unit_2023': 150, 'price_2017': new, 'item_name': name, 'service_code': code, 'dispensing_date': '2026-03-01'}
+        db = DB(rbrm_reprice_runs=[{'id': 1, 'mode': 'apply', 'status': 'requested'}], rbrm_reprice_code_names=[{'code': c, 'site_name': n} for c, n in pairs],
+                rbrm_reprice_bills=[{'id': 1, 'run_id': 1, 'status': 'QUEUED', 'apply_requested': True, 'receipt_id': '9', 'decree_number': '5'}],
+                rbrm_bills=[{'receipt_id': '9', 'state': 'OUTSTANDING', 'national_id': '', 'site': {}}],
+                rbrm_lines=[ln(1, '1', 'انزيمات كبد', 70), ln(2, '2', 'حمض بوليك', 100)])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(R, BASE_DIR=tmp, SHARED_DIR=tmp, LEARNED_FILE=tmp + '/l', MANUAL_NAMES_FILE=tmp + '/m.csv', login=lambda: True,
+                fetch_bill_page=page, fetch_bill_list_info=lambda d, r: None, reprice_line=edit, read_edit_form_values=lambda d, r, p: (None, 1)):
+            return W.run(db, 1), cost, db
+    def test_without_names_the_bill_is_flagged_and_untouched(self):
+        out, cost, db = self.go([])
+        self.assertEqual((out, cost), ({'SKIPPED': 1}, {'7': 150.0, '8': 150.0}))
+    def test_with_names_the_same_bill_is_repriced(self):
+        out, cost, db = self.go([('1', 'SGOT,SGPT'), ('2', 'Uric acid')])
+        self.assertEqual((out, cost), ({'DONE': 1}, {'7': 70.0, '8': 100.0}))
+
+
+class NameRules(unittest.TestCase):
+    """the owner's rule: these SMC line names are repriced to 25 each, whatever the Excel rows say or omit"""
+    RULES = [{'active': True, 'site_name': 'SGOT,SGPT', 'new_unit': 25, 'excel_names': ['انزيمات كبد']}, {'active': True, 'site_name': 'A S T', 'new_unit': 25, 'excel_names': ['ايه اس تي']},
+             {'active': True, 'site_name': 'Uric acid', 'new_unit': 25, 'excel_names': ['حمض بوليك']}, {'active': True, 'site_name': 'creatinine clearance', 'new_unit': 25, 'excel_names': []}]
+    def go(self, site, excel, rules=None):
+        cost = {k: v[1] for k, v in site.items()}
+        page = lambda d, r: [R.SiteRow(k, v[0], '1', cost[k], '2026-03-01') for k, v in site.items()]
+        def edit(d, r, m):
+            if not R.DRY_RUN: cost[m.site.pid] = m.item.new_total
+            return True, 'ok', ''
+        ln = lambda no, code, name: {'receipt_id': '9', 'line_no': no, 'qty': 1, 'unit_2023': 70, 'price_2017': 25, 'item_name': name, 'service_code': code, 'dispensing_date': '2026-03-01'}
+        db = DB(rbrm_reprice_runs=[{'id': 1, 'mode': 'apply', 'status': 'requested'}], rbrm_reprice_name_rules=self.RULES if rules is None else rules,
+                rbrm_reprice_bills=[{'id': 1, 'run_id': 1, 'status': 'QUEUED', 'apply_requested': True, 'receipt_id': '9', 'decree_number': '5'}],
+                rbrm_bills=[{'receipt_id': '9', 'state': 'OUTSTANDING', 'national_id': '', 'site': {}}], rbrm_lines=[ln(i + 1, c, n) for i, (c, n) in enumerate(excel)])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(R, BASE_DIR=tmp, SHARED_DIR=tmp, LEARNED_FILE=tmp + '/l', MANUAL_NAMES_FILE=tmp + '/m.csv', login=lambda: True,
+                fetch_bill_page=page, fetch_bill_list_info=lambda d, r: None, reprice_line=edit, read_edit_form_values=lambda d, r, p: (None, 1)):
+            return W.run(db, 1), cost, db
+    SITE = {'7': ('SGOT,SGPT', 70.0), '8': ('A S T', 70.0), '9': ('creatinine clearance', 70.0), '10': ('Uric acid', 70.0), '11': ('Urea', 25.0), '12': ('CBC', 150.0)}
+    def test_every_named_line_becomes_25_and_nothing_else_moves(self):
+        out, cost, db = self.go(self.SITE, [('1', 'انزيمات كبد'), ('2', 'ايه اس تي'), ('3', 'حمض بوليك')])
+        self.assertEqual(out, {'DONE': 1})
+        self.assertEqual(cost, {'7': 25.0, '8': 25.0, '9': 25.0, '10': 25.0, '11': 25.0, '12': 150.0})       # creatinine clearance has no Excel row and is still done
+        b = db.t['rbrm_reprice_bills'][0]
+        self.assertEqual((b['lines_issues'], b['lines_repriced'], b['value_before'], b['value_after']), (0, 4, 455.0, 275.0))
+    def test_a_bill_with_an_excel_row_and_no_site_line_is_flagged_not_half_done(self):
+        site = {k: v for k, v in self.SITE.items() if k not in ('10', '11')}                         # no 'Uric acid' line on this bill
+        out, cost, db = self.go(site, [('1', 'انزيمات كبد'), ('3', 'حمض بوليك')])
+        self.assertEqual(out, {'PREVIEWED': 1})                                          # flagged ⚠ and untouched: an Excel row found no line, so the bill is not what the app recorded
+        self.assertEqual((cost['7'], cost['8'], cost['9']), (70.0, 70.0, 70.0)); self.assertTrue(db.t['rbrm_reprice_bills'][0]['message'].startswith('⚠'))
+    def test_without_rules_the_ambiguous_bill_is_still_refused(self):
+        out, cost, db = self.go(self.SITE, [('1', 'انزيمات كبد'), ('2', 'ايه اس تي'), ('3', 'حمض بوليك')], rules=[])
+        self.assertEqual(cost['7'], 70.0)
 
 if __name__ == '__main__': unittest.main()
