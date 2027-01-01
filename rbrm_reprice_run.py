@@ -14,10 +14,14 @@ import contextlib, datetime as dt, io, json, logging, math, os, sys, time
 import requests
 
 if not os.environ.get('SMC_BASE_URL'): os.environ.pop('SMC_BASE_URL', None)     # an unset secret arrives as ''
-import SMC_Reprice as R
+
+try: import SMC_Reprice as R
+except ModuleNotFoundError as e:        # the plan and finalize jobs install only `requests`: they never touch the site
+    R, NO_SITE_LIBS = None, str(e)
 
 STOP_AFTER_FAILED = 5
-DEFAULT_CHUNK, DEFAULT_MAX_SHARDS, PROGRESS_EVERY = 10, 20, 4.0
+DEFAULT_CHUNK, DEFAULT_MAX_SHARDS, PROGRESS_EVERY = 10, 20, 15.0     # every session recounts the whole run to report progress: not every 4 s
+DB_SECONDS = [0.0]                                                       # time spent waiting for the database (the rest of a bill's time is the SMC site)
 
 
 class DB:
@@ -27,7 +31,9 @@ class DB:
         self.h = {'apikey': key, 'Authorization': f'Bearer {key}'}
 
     def call(self, method, path, body=None):
+        t = time.time()
         r = requests.request(method, self.base + path, headers=self.h, json=body, timeout=60); r.raise_for_status()
+        DB_SECONDS[0] += time.time() - t
         return r.json() if method == 'GET' else None
 
     def get(self, path): return self.call('GET', path)
@@ -75,16 +81,45 @@ def items_of(job, nid, lines):
     return out
 
 
-def snapshot(decree, rid):
+def to_snapshot(rows):
     return [{'line': str(s.pid), 'name': s.name, 'qty': str(s.qty_text), 'cost': num(s.cost) if s.cost == s.cost else None, 'date': s.date}
-            for s in quiet(R.fetch_bill_page, decree, rid)]
+            for s in rows]
+
+
+def snapshot(decree, rid):
+    return to_snapshot(quiet(R.fetch_bill_page, decree, rid))
+
+
+@contextlib.contextmanager
+def reuse_first_read(decree, rid, rows):
+    """the script reads the bill page again at its start: hand it the read we already made (ONCE; the after-edit check still reads the site)"""
+    orig, box = R.fetch_bill_page, ([rows] if rows is not None else [])
+    def read(d, r, *a, **k): return box.pop() if box and str(d) == str(decree) and str(r) == str(rid) else orig(d, r, *a, **k)
+    R.fetch_bill_page = read
+    try: yield
+    finally: R.fetch_bill_page = orig
+
+
+PRE = {'bills': {}, 'lines': {}}       # read in blocks of 100 bills per session instead of two requests per bill
+
+
+def prefetch(db, jobs):
+    for k in range(0, len(jobs), 100):
+        ids = ','.join(str(j['receipt_id']) for j in jobs[k:k + 100])
+        for b in db.get(f'rbrm_bills?select=receipt_id,state,national_id,value_2023,value_2017,site&receipt_id=in.({ids})'): PRE['bills'][str(b['receipt_id'])] = b
+        for l in db.get_all(f'rbrm_lines?select=*&receipt_id=in.({ids})&order=receipt_id,line_no'): PRE['lines'].setdefault(str(l['receipt_id']), []).append(l)
 
 
 def one(db, job, run_id, apply):
-    """-> the bill's new status"""
+    """-> the bill's new status.
+    PREVIEW: reads the bill, records what an apply WOULD do, edits nothing.
+    APPLY  : a bill that was previewed and is unchanged since is edited at once. A bill that was never previewed (direct apply) or that
+             changed since its preview is first checked on the spot, exactly like a preview: if every line is as the app recorded it, it is
+             edited; if anything differs, NOTHING is edited and its real, current state is stored as its preview with a warning, so it
+             can be investigated and applied afterwards."""
     rid, decree = str(job['receipt_id']), str(job['decree_number'])
     where = f"rbrm_reprice_bills?id=eq.{job['id']}"
-    bill = (db.get(f'rbrm_bills?select=state,national_id,value_2023,value_2017,site&receipt_id=eq.{rid}') or [{}])[0]
+    bill = PRE['bills'].pop(rid, None) or (db.get(f'rbrm_bills?select=state,national_id,value_2023,value_2017,site&receipt_id=eq.{rid}') or [{}])[0]
     site = bill.get('site') or {}
     head = {'submitted_at': str(site.get('registered_at') or '')[:10] or None, 'list_value': num(str(site.get('value') or '').replace(',', ''))}
 
@@ -93,62 +128,91 @@ def one(db, job, run_id, apply):
 
     if bill.get('state') != 'OUTSTANDING': return stop('SKIPPED', 'لم تعد الفاتورة تحتاج إعادة تسعير')
     try:
-        items = items_of(job, str(bill.get('national_id') or ''), db.get(f'rbrm_lines?receipt_id=eq.{rid}&order=line_no'))
+        items = items_of(job, str(bill.get('national_id') or ''), PRE['lines'].pop(rid, None) or db.get(f'rbrm_lines?receipt_id=eq.{rid}&order=line_no'))
     except ValueError as e:
         return stop('SKIPPED', str(e))
-    before = snapshot(decree, rid)
-    if apply and before != (job.get('preview') or {}).get('lines'):
-        return stop('PREVIEWED', 'تغيرت الفاتورة بعد المعاينة - أعد المعاينة')
+    first_read = quiet(R.fetch_bill_page, decree, rid)
+    before = to_snapshot(first_read)
 
-    start, bills_start = len(R._RUN_ITEMS), len(R._RUN_BILLS)
-    quiet(R.process_bill, decree, rid, items)
-    rows, summary = R._RUN_ITEMS[start:], (R._RUN_BILLS[bills_start:] or [{}])[-1]
-    count = lambda *s: sum(r['Status'] in s for r in rows)
-    lines = [{'bill_id': job['id'], 'run_id': run_id, 'phase': 'apply' if apply else 'preview', 'receipt_id': rid,
-              'line_no': r['Excel_Row'], 'site_line_id': str(r['Site_Line_ID']), 'item_code': r['Item_Code'], 'item_name': r['Item_Name_Excel'],
-              'site_item_name': r['Site_Item_Name'], 'dispensing_date': r['Dispensing_Date'] or None, 'qty': r['Qty'],
-              'cost_before': num(r['Site_Cost_Before']),
-              'cost_after': num(r['Expected_Line_After'] if r['Status'] == R.S_DRY else r['Site_Cost_After']),
-              'expected_before': r['Expected_Line_Before'], 'expected_after': r['Expected_Line_After'],
-              'status': r['Status'], 'detail': r['Detail']} for r in rows]
-    db.delete(f"rbrm_reprice_lines?bill_id=eq.{job['id']}&phase=eq.preview")
-    if lines: db.post('rbrm_reprice_lines', lines)
+    def one_pass(read):
+        start, bills_start = len(R._RUN_ITEMS), len(R._RUN_BILLS)
+        with reuse_first_read(decree, rid, read): quiet(R.process_bill, decree, rid, items)
+        rows, summary = R._RUN_ITEMS[start:], (R._RUN_BILLS[bills_start:] or [{}])[-1]
+        count = lambda *s: sum(r['Status'] in s for r in rows)
+        lines = [{'bill_id': job['id'], 'run_id': run_id, 'phase': 'apply' if not R.DRY_RUN else 'preview', 'receipt_id': rid,
+                  'line_no': r['Excel_Row'], 'site_line_id': str(r['Site_Line_ID']), 'item_code': r['Item_Code'], 'item_name': r['Item_Name_Excel'],
+                  'site_item_name': r['Site_Item_Name'], 'dispensing_date': r['Dispensing_Date'] or None, 'qty': r['Qty'],
+                  'cost_before': num(r['Site_Cost_Before']),
+                  'cost_after': num(r['Expected_Line_After'] if r['Status'] == R.S_DRY else r['Site_Cost_After']),
+                  'expected_before': r['Expected_Line_Before'], 'expected_after': r['Expected_Line_After'],
+                  'status': r['Status'], 'detail': r['Detail']} for r in rows]
+        return rows, summary, count, lines
 
+    def save_preview(rows, summary, count, lines, warning=''):
+        db.delete(f"rbrm_reprice_lines?bill_id=eq.{job['id']}&phase=eq.preview")
+        if lines: db.post('rbrm_reprice_lines', lines)
+        total = num(summary.get('Site_Lines_Total_Before'))
+        if total is None: total = num(sum(x['cost'] or 0 for x in before))
+        issues = count(R.S_MISMATCH, R.S_NOT_FOUND, R.S_AMBIGUOUS, R.S_FAILED, R.S_UNVERIFIED)
+        result = summary.get('Bill_Result') or ''
+        drop = sum((l['cost_before'] or 0) - (l['cost_after'] or 0) for l in lines if l['status'] == R.S_DRY)
+        status = 'PREVIEWED' if count(R.S_DRY) else 'SKIPPED'
+        db.patch(where, {**head, 'result': result, 'lines_expected': len(items), 'lines_issues': issues, 'value_before': total, 'status': status,
+                         'message': warning or (f'{result}: {issues} issue(s)' if issues else result), 'apply_requested': False,
+                         'lines_repriced': count(R.S_DRY), 'value_after': num(total - drop), 'preview': {'lines': before}, 'preview_at': now()})
+        return status
+
+    if not apply:
+        return save_preview(*one_pass(first_read))
+
+    if before != (job.get('preview') or {}).get('lines'):           # never previewed, or changed since: check it on the spot first
+        why = 'تغيرت الفاتورة بعد المعاينة' if (job.get('preview') or {}).get('lines') else 'لم تُعاين من قبل'
+        R.DRY_RUN = True
+        try: check = one_pass(first_read)
+        finally: R.DRY_RUN = False
+        rows, summary, count, lines = check
+        same = lambda r: (num(r['Site_Cost_Before']) is not None and num(r['Expected_Line_Before']) is not None
+                          and abs(num(r['Site_Cost_Before']) - num(r['Expected_Line_Before'])) <= 0.01)
+        # the site script also reprices a line whose site price is NOT the recorded one when name, date and quantity match (NAME_FORCED):
+        # for a bill nobody reviewed that is exactly "something changed", so it counts as different too
+        odd = [r for r in rows if r['Status'] not in (R.S_DRY, R.S_ALREADY) or (r['Status'] == R.S_DRY and not same(r))]
+        if odd or not count(R.S_DRY):
+            return save_preview(rows, summary, count, lines, f'⚠ لم تُنفَّذ ({why}): {len(odd) or len(rows)} بند يختلف عما سجله التطبيق - لم يُعدَّل شيء، وهذه معاينتها الفعلية للمراجعة')
+        first_read = None                                              # the edit below reads the bill again, fresh
+
+    rows, summary, count, lines = one_pass(first_read)
     total = num(summary.get('Site_Lines_Total_Before'))
     if total is None: total = num(sum(x['cost'] or 0 for x in before))
     issues = count(R.S_MISMATCH, R.S_NOT_FOUND, R.S_AMBIGUOUS, R.S_FAILED, R.S_UNVERIFIED)
     result = summary.get('Bill_Result') or ''
+    db.delete(f"rbrm_reprice_lines?bill_id=eq.{job['id']}&phase=eq.preview")      # the apply's lines replace the provisional preview ones
+    if lines: db.post('rbrm_reprice_lines', lines)
     patch = {**head, 'result': result, 'lines_expected': len(items), 'lines_issues': issues, 'value_before': total,
              'message': f'{result}: {issues} issue(s)' if issues else result}
-    if not apply:
-        drop = sum((l['cost_before'] or 0) - (l['cost_after'] or 0) for l in lines if l['status'] == R.S_DRY)
-        status = 'PREVIEWED' if count(R.S_DRY) else 'SKIPPED'
-        patch.update(status=status, lines_repriced=count(R.S_DRY), value_after=num(total - drop), preview={'lines': before}, preview_at=now())
-    else:
-        ok = count(R.S_OK)
-        if summary.get('Unexpected_Changes') or count(R.S_UNVERIFIED): status = 'CHECK'
-        elif ok: status = 'PARTIAL' if issues else 'DONE'
-        else: status = 'FAILED' if count(R.S_FAILED) or not rows else 'SKIPPED'
-        after = num(summary.get('Site_Lines_Total_After'))
-        patch.update(status=status, lines_repriced=ok, value_after=total if after is None else after, done_at=now())
-        if status in ('DONE', 'PARTIAL'):      # a second pass on a partly done bill replaces the first, keeping its original "before"
-            old = db.get(f"rbrm_reprice_bills?select=id,value_before,lines_repriced&receipt_id=eq.{rid}&status=eq.PARTIAL&id=neq.{job['id']}&order=id")
-            if old:
-                patch.update(value_before=old[0]['value_before'], lines_repriced=ok + sum(o['lines_repriced'] or 0 for o in old))
-                for o in old: db.patch(f"rbrm_reprice_bills?id=eq.{o['id']}", {'status': 'SKIPPED', 'message': 'دمجت في محاولة لاحقة'})
+    ok = count(R.S_OK)
+    if summary.get('Unexpected_Changes') or count(R.S_UNVERIFIED): status = 'CHECK'
+    elif ok: status = 'PARTIAL' if issues else 'DONE'
+    else: status = 'FAILED' if count(R.S_FAILED) or not rows else 'SKIPPED'
+    after = num(summary.get('Site_Lines_Total_After'))
+    patch.update(status=status, lines_repriced=ok, value_after=total if after is None else after, done_at=now(), apply_requested=False)
+    if status in ('DONE', 'PARTIAL'):      # a second pass on a partly done bill replaces the first, keeping its original "before"
+        old = db.get(f"rbrm_reprice_bills?select=id,value_before,lines_repriced&receipt_id=eq.{rid}&status=eq.PARTIAL&id=neq.{job['id']}&order=id")
+        if old:
+            patch.update(value_before=old[0]['value_before'], lines_repriced=ok + sum(o['lines_repriced'] or 0 for o in old))
+            for o in old: db.patch(f"rbrm_reprice_bills?id=eq.{o['id']}", {'status': 'SKIPPED', 'message': 'دمجت في محاولة لاحقة'})
     db.patch(where, patch)
     return status
 
 
 def wanted(apply):
     """the bills of a run that still await work: previews queue as QUEUED, an apply takes only previewed bills the user confirmed"""
-    return 'status=eq.PREVIEWED&apply_requested=eq.true' if apply else 'status=eq.QUEUED'
+    return 'apply_requested=eq.true&status=in.(PREVIEWED,QUEUED)' if apply else 'status=eq.QUEUED'
 
 
 def tally(db, run_id, apply):
     """-> (processed, still_to_do, {status: count}) counted from the bills themselves (the one source every shard agrees on)"""
     rows = db.get_all(f'rbrm_reprice_bills?select=id,status,apply_requested&run_id=eq.{run_id}&order=id')
-    waiting = (lambda r: r.get('status') == 'PREVIEWED' and bool(r.get('apply_requested'))) if apply else (lambda r: r.get('status') == 'QUEUED')
+    waiting = (lambda r: r.get('status') in ('PREVIEWED', 'QUEUED') and bool(r.get('apply_requested'))) if apply else (lambda r: r.get('status') == 'QUEUED')
     todo = [r for r in rows if waiting(r)]
     undone = {r['id'] for r in todo}; stats = {}
     for r in rows:
@@ -182,11 +246,15 @@ def plan(db, run_id, chunk=DEFAULT_CHUNK, max_shards=DEFAULT_MAX_SHARDS, account
 
 def work(db, run_id, jobs, apply, progress=None):
     """the common loop: one SMC login, then the bills in order. Stops THIS session after STOP_AFTER_FAILED failed bills in a row."""
+    if R is None: raise RuntimeError('the site libraries are not installed: ' + NO_SITE_LIBS)
     R.DRY_RUN = not apply
     quiet(R.init_session, None, None, not apply)
     if not quiet(R.login): raise RuntimeError('SMC login failed')
     stats, streak = {}, 0
     print(f"{len(jobs)} bill(s), {'APPLY' if apply else 'PREVIEW'}", flush=True)
+    t_start, db_start = time.time(), DB_SECONDS[0]
+    try: prefetch(db, jobs)
+    except Exception: PRE['bills'].clear(); PRE['lines'].clear()           # a failed block read only costs speed: every bill falls back to its own reads
     for i, job in enumerate(jobs, 1):
         try: status = one(db, job, run_id, apply)
         except Exception as e:      # after an APPLY began, the bill may already be edited: it must be looked at
@@ -197,7 +265,17 @@ def work(db, run_id, jobs, apply, progress=None):
         if progress: progress(i, stats)
         print(f'  {i}/{len(jobs)} {status}', flush=True)
         if streak >= STOP_AFTER_FAILED: raise RuntimeError(f'stopped after {streak} failed bills in a row')
+    timing(len(jobs), time.time() - t_start, DB_SECONDS[0] - db_start)
     return stats
+
+
+def timing(n, total, db_s):
+    """where the time of this session went (counts and seconds only): the SMC site, the database, or neither"""
+    if not n: return
+    line = f'timing: {n} bill(s) in {total:.0f}s = {total / n:.1f}s per bill | waiting for the database {db_s:.0f}s ({db_s / max(total, 1e-9) * 100:.0f}%) | SMC site and the rest {total - db_s:.0f}s'
+    print(line, flush=True)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as fh: fh.write('### ' + line + '\n')
 
 
 def run_shard(db, run_id, ids, tick=PROGRESS_EVERY):
@@ -242,7 +320,7 @@ def run(db, run_id):
     if not found: print('no such requested run'); return None
     apply = found[0]['mode'] == 'apply'
     db.patch(f'rbrm_reprice_runs?id=eq.{run_id}', {'status': 'running', 'started_at': now()})
-    wanted = 'status=eq.PREVIEWED&apply_requested=eq.true' if apply else 'status=eq.QUEUED'
+    wanted = 'apply_requested=eq.true&status=in.(PREVIEWED,QUEUED)' if apply else 'status=eq.QUEUED'
     jobs = db.get(f'rbrm_reprice_bills?select=*&run_id=eq.{run_id}&{wanted}&order=id')
     R.DRY_RUN = not apply
     quiet(R.init_session, None, None, not apply)
