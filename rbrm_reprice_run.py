@@ -10,7 +10,7 @@ PARALLEL (the workflow's three jobs; every mode works on the SAME rbrm_reprice_*
   --finalize  last job (runs even after failures / cancel): recomputes processed + stats from the bills themselves and closes the run.
   (no flag)   the original single-session run, unchanged - for a manual / local run.
 Progress is never a per-shard counter: it is always RECOUNTED from rbrm_reprice_bills, so any number of shards can report at once."""
-import contextlib, datetime as dt, io, json, logging, math, os, sys, time
+import contextlib, csv, datetime as dt, io, json, logging, math, os, sys, time
 import requests
 
 if not os.environ.get('SMC_BASE_URL'): os.environ.pop('SMC_BASE_URL', None)     # an unset secret arrives as ''
@@ -81,6 +81,52 @@ def items_of(job, nid, lines):
     return out
 
 
+def load_code_names(db):
+    """A runner starts empty, so the script could never learn which site name belongs to which service code and refused every line whose price is shared
+    by several tests (AMBIGUOUS). The names now live in the database (rbrm_reprice_code_names: confirmed by earlier repriced lines, plus the hand-made
+    ones) and are handed to the script as its 'manual names' file, which it trusts at once. Counts only; a failure just means the old behaviour."""
+    try:
+        rows = db.get_all('rbrm_reprice_code_names?select=code,site_name&order=code,site_name')
+        with open(R.MANUAL_NAMES_FILE, 'w', encoding='utf-8-sig', newline='') as fh:
+            w = csv.writer(fh); w.writerow(['code', 'site_name']); w.writerows((r['code'], r['site_name']) for r in rows)
+        R._learned_cache['t'] = 0.0
+        print(f'{len(rows)} code-name pair(s) loaded', flush=True)
+    except Exception as e:
+        print('code names not loaded:', type(e).__name__, flush=True)
+
+
+RULES = {}      # site name (normalised) -> {'new': unit price, 'excel': {normalised Excel item names this rule stands in for}}
+
+
+def load_name_rules(db):
+    """Fixed prices the owner decided by SMC line name (rbrm_reprice_name_rules): e.g. every 'A S T' line is repriced to 25 whatever the Excel row says.
+    Loaded once per session; a failure only means no rules."""
+    RULES.clear()
+    try:
+        for r in db.get_all('rbrm_reprice_name_rules?select=site_name,new_unit,excel_names&active=eq.true&order=site_name'):
+            RULES[R.norm_name(r['site_name'])] = {'new': float(r['new_unit']), 'excel': {R.norm_name(x) for x in (r.get('excel_names') or [])}}
+        print(f'{len(RULES)} name rule(s) loaded', flush=True)
+    except Exception as e:
+        print('name rules not loaded:', type(e).__name__, flush=True)
+
+
+def apply_rules(items, site_rows, decree, rid, nid):
+    """-> the items to send to the site script: one item per site line a rule covers (priced above the rule price), placed first so it takes its line,
+    plus the Excel items that are not stood in for.  An Excel item is dropped only when a rule line on the SAME date and quantity takes its place."""
+    if not RULES: return items
+    pool, synth = list(items), []
+    for k, s in enumerate(site_rows):
+        rule = RULES.get(s.name_key)
+        if not rule or not s.qty or s.qty <= 0 or s.cost is None or s.cost != s.cost: continue
+        unit = s.cost / s.qty
+        if unit <= rule['new'] + 0.005: continue                       # already at (or below) the rule price
+        synth.append(R.Item(row_no=900 + k, decree=decree, bill=rid, nid=nid, date=s.date or '', name=s.name, code='NAME:' + s.name_key,
+                            qty=s.qty, cur=round(unit, 4), new=rule['new'], warn=''))
+        cover = next((i for i in pool if R.norm_name(i.name) in rule['excel'] and i.date == s.date and i.qty == s.qty), None)
+        if cover is not None: pool.remove(cover)
+    return synth + pool
+
+
 def to_snapshot(rows):
     return [{'line': str(s.pid), 'name': s.name, 'qty': str(s.qty_text), 'cost': num(s.cost) if s.cost == s.cost else None, 'date': s.date}
             for s in rows]
@@ -133,6 +179,7 @@ def one(db, job, run_id, apply):
         return stop('SKIPPED', str(e))
     first_read = quiet(R.fetch_bill_page, decree, rid)
     before = to_snapshot(first_read)
+    items = apply_rules(items, first_read, decree, rid, str(bill.get('national_id') or ''))
 
     def one_pass(read):
         start, bills_start = len(R._RUN_ITEMS), len(R._RUN_BILLS)
@@ -249,6 +296,7 @@ def work(db, run_id, jobs, apply, progress=None):
     if R is None: raise RuntimeError('the site libraries are not installed: ' + NO_SITE_LIBS)
     R.DRY_RUN = not apply
     quiet(R.init_session, None, None, not apply)
+    load_code_names(db); load_name_rules(db)
     if not quiet(R.login): raise RuntimeError('SMC login failed')
     stats, streak = {}, 0
     print(f"{len(jobs)} bill(s), {'APPLY' if apply else 'PREVIEW'}", flush=True)
@@ -324,6 +372,7 @@ def run(db, run_id):
     jobs = db.get(f'rbrm_reprice_bills?select=*&run_id=eq.{run_id}&{wanted}&order=id')
     R.DRY_RUN = not apply
     quiet(R.init_session, None, None, not apply)
+    load_code_names(db); load_name_rules(db)
     if not quiet(R.login): raise RuntimeError('SMC login failed')
     stats, streak = {}, 0
     print(f"run {run_id}: {len(jobs)} bill(s), {'APPLY' if apply else 'PREVIEW'}", flush=True)
