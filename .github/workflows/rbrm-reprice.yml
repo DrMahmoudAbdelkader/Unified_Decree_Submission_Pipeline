@@ -1,28 +1,100 @@
+# Refused bills repricing (started from the app) - PARALLEL.
+#
+#   plan      (~30 s)  marks the run 'running', takes the bills of the run that still await work (PREVIEW: queued ones, APPLY: the previewed
+#                      bills you confirmed) and splits them into balanced sessions: about chunk_size bills each, at most max_shards sessions.
+#                      500 bills -> 20 sessions of 25, all started at the same moment. All bills of one receipt stay in one session.
+#   reprice   (matrix) one runner per session. Each logs in ONCE and works through ITS OWN bills only (a bill is in exactly one session), using the
+#                      same SMC_Reprice.py as before. Every session reports progress by recounting the run's bills, so the app's live progress bar is exact.
+#   finalize  (always) closes the run from the bills' own state: 'done' only when every bill was processed. A session that stopped or was cancelled
+#                      leaves its bills untouched and the run ends as 'error' with the number of bills not processed - never a silent 'done'.
+#
+# SMC LOGINS: by default every session signs in with the same account (as the monitor does). If the site allows one session per account, add
+# secrets SMC_POOL_USERNAME_<n> / SMC_POOL_PASSWORD_<n> (same names the status / open-check workflows use) and set smc_account_count to n: session k then
+# uses account ((k-1) mod n)+1. Sessions start 2 s apart so the logins do not hit the site at the same instant.
+# GitHub runs at most 20 jobs at once on most plans (shared with your other workflows); extra sessions simply wait for a free slot.
 name: Refused bills repricing (started from the app)
 on:
   workflow_dispatch:
     inputs:
-      run_id:  {description: 'rbrm_reprice_runs id (set by the app)', required: true}
-      account: {description: 'new or old (set by the app)', required: true, default: new}
+      run_id:            {description: 'rbrm_reprice_runs id (set by the app)', required: true}
+      account:           {description: 'new or old (set by the app)', required: true, default: new}
+      chunk_size:        {description: 'About this many bills per parallel session', required: false, default: '10'}
+      max_shards:        {description: 'Maximum parallel sessions (GitHub allows 20 jobs at once)', required: false, default: '20'}
+      smc_account_count: {description: 'How many SMC_POOL_USERNAME_<n> accounts exist (1 = every session uses the usual account)', required: false, default: '1'}
 concurrency: rbrm-reprice
+permissions:
+  contents: read
 jobs:
-  reprice:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     env:
       RUN_ID: ${{ inputs.run_id }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-      # same logins as the monitor that read these bills
-      SMC_USER: ${{ inputs.account == 'old' && secrets.SMC_OLD_USERNAME || secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
-      SMC_PASS: ${{ inputs.account == 'old' && secrets.SMC_OLD_PASSWORD || secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+      SMC_BASE_DIR: /tmp/smc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install --disable-pip-version-check --quiet pandas openpyxl requests beautifulsoup4
+      - id: plan
+        env:
+          CHUNK_SIZE: ${{ inputs.chunk_size || '10' }}
+          MAX_SHARDS: ${{ inputs.max_shards || '20' }}
+          SMC_ACCOUNT_COUNT: ${{ inputs.smc_account_count || '1' }}
+        run: python rbrm_reprice_run.py --plan
+
+  reprice:
+    needs: plan
+    if: ${{ needs.plan.outputs.count != '0' }}      # an empty matrix is a hard error in Actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false            # one stopped session must never cancel the others mid-bill
+      max-parallel: 20
+      matrix:
+        batch: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      SHARD_IDS: ${{ matrix.batch.ids }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      # same logins as the monitor that read these bills; optional per-session pool accounts (new site only)
+      SMC_USER: ${{ inputs.account == 'old' && secrets.SMC_OLD_USERNAME || secrets[format('SMC_POOL_USERNAME_{0}', matrix.batch.slot)] || secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+      SMC_PASS: ${{ inputs.account == 'old' && secrets.SMC_OLD_PASSWORD || secrets[format('SMC_POOL_PASSWORD_{0}', matrix.batch.slot)] || secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
       SMC_BASE_URL: ${{ inputs.account == 'old' && secrets.SMC_OLD_BASE_URL || '' }}
       SMC_BASE_DIR: /tmp/smc
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - run: pip install pandas openpyxl requests beautifulsoup4
-      - run: python rbrm_reprice_run.py
+      - run: pip install --disable-pip-version-check --quiet pandas openpyxl requests beautifulsoup4
+      - name: Stagger login (session ${{ matrix.batch.n }})
+        run: sleep $(( (${{ matrix.batch.n }} - 1) * 2 ))
+      - name: Reprice ${{ matrix.batch.name }}
+        run: python rbrm_reprice_run.py --shard
+
+  finalize:
+    needs: [plan, reprice]
+    if: ${{ always() }}                  # also after a failed / cancelled session
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SMC_BASE_DIR: /tmp/smc
+      PLAN_RESULT: ${{ needs.plan.result }}
+      SHARDS_RESULT: ${{ needs.reprice.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install --disable-pip-version-check --quiet pandas openpyxl requests beautifulsoup4
+      - run: python rbrm_reprice_run.py --finalize
       - if: failure() || cancelled()
         run: python rbrm_reprice_run.py --abort
