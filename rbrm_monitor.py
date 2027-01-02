@@ -37,9 +37,13 @@ def judge(bill, code, notes, details, cat):
     if not d or not d["items"]: return None
     items = [(i["Item_Name"], float(i["Quantity"]) or 1, float(i["Price"])) for i in d["items"]]
     p = C.price_bill(items, cat)
-    # "repriced" needs proof: nothing above 2017 AND enough lines recognised
+    # lab / scan lines carry no drug unit; medicines and supplies are not on the 2017 service list
+    unknown = [i["Item_Name"] for i in d["items"] if str(i.get("Unit") or "N/A").strip() == "N/A" and "مستلزمات" not in i["Item_Name"] and i["Item_Name"] in p["unmapped"]]
+    bill["unknown_services"] = unknown
+    if p["reduction"] > C.TOL or unknown: return "OUTSTANDING"
     if len(items) - len(p["unmapped"]) < bill["lines_count"]: return "OUTSTANDING"
-    return C.state(code, notes, p["reduction"], float(bill["reduction"]))
+    # nothing above the 2017 list: either it was repriced, or the refusal was wrong from the start
+    return "REPRICED_AWAITING_RESUBMIT" if float(bill["reduction"] or 0) > C.TOL else "ALREADY_COMPLIANT"
 
 def fill(bill, items, cat, dry):
     """A discovered bill has no lines yet: store the lines priced above the 2017 list."""
@@ -50,7 +54,7 @@ def fill(bill, items, cat, dry):
         m = re.search(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", i.get("Dispensing_Date") or "")
         lines.append({"receipt_id": bill["receipt_id"], "line_no": len(lines) + 1, "dispensing_date": f"{m[3]}-{int(m[2]):02d}-{int(m[1]):02d}" if m else None,
                       "item_name": i["Item_Name"], "service_code": e["code"], "qty": qty, "unit_2023": round(unit, 2), "price_2017": e["price_2017"]})
-    if not lines: return
+    if not lines or len(lines) <= (bill.get("lines_count") or 0): return      # never shrink what was recorded
     old = sum(x["qty"] * x["unit_2023"] for x in lines); new = sum(x["qty"] * x["price_2017"] for x in lines)
     totals = {"lines_count": len(lines), "value_2023": round(old, 2), "value_2017": round(new, 2), "reduction": round(old - new, 2)}
     bill.update(totals)
@@ -74,7 +78,7 @@ def check_decree(smc, found, bills, cat, site, dry, n):
         seen = {}
         def details():
             d = smc.receipt_details(rid)
-            if d and not b["lines_count"]: fill(b, d["items"], cat, dry)
+            if d: fill(b, d["items"], cat, dry)
             if d: seen.update(header={k: v for k, v in d.items() if k != "items"}, items=d["items"])
             return d
         st = judge(b, code, notes, details, cat)
@@ -82,7 +86,7 @@ def check_decree(smc, found, bills, cat, site, dry, n):
         if code.upper().startswith("R") and not seen and not (b.get("site") or {}).get("items"): details()
         n["read"] += 1
         if dry: print(rid, code, b["state"], "->", st)
-        else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, "account": site, "category": C.classify(notes[-1]) if notes else None, **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
+        else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, "account": site, "category": C.classify(notes[-1]) if notes else None, "unknown_services": b.get("unknown_services", []), **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
 
 def catalogue():
     return C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")])
