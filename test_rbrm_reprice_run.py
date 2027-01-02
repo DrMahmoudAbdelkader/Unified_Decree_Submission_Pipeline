@@ -162,7 +162,9 @@ class Why(unittest.TestCase):
         cost = {k: v[1] for k, v in live.items()}
         page = lambda d, r: [R.SiteRow(k, v[0], v[2] if len(v) > 2 else '1', cost[k], '2026-03-01') for k, v in live.items()]
         edits = []
-        def edit(d, r, m): edits.append(m); return True, 'ok', ''
+        def edit(d, r, m):
+            if not R.DRY_RUN: edits.append(m); cost[str(m.site.pid)] = m.item.new_total
+            return True, 'ok', ''
         db = DB(rbrm_reprice_runs=[{'id': 1, 'mode': 'apply', 'status': 'requested'}], rbrm_catalog=self.CAT if cat is None else cat, rbrm_reprice_name_rules=[], rbrm_out_of_scope_services=[{'name_key': k} for k in oos],
                 rbrm_reprice_bills=[{'id': 1, 'run_id': 1, 'status': 'QUEUED', 'apply_requested': True, 'receipt_id': '9', 'decree_number': '5',
                                      'expected_before': expected[0], 'expected_after': expected[1]}],
@@ -172,13 +174,13 @@ class Why(unittest.TestCase):
             W.CATALOG.clear()
             out = W.run(db, 1)
         return out, db.t['rbrm_reprice_bills'][0], db.t['rbrm_reprice_lines'], edits
-    def test_no_recorded_line_but_the_monitor_saw_one_above_the_list(self):
-        items = [{'Item_Name': 'صورة دم كاملة', 'Quantity': 2, 'Price': 300, 'Dispensing_Date': '01/03/2026'}, {'Item_Name': 'شيء غريب', 'Quantity': 1, 'Price': 40}]
-        out, b, ln, edits = self.go({'7': ('CBC', 150.0)}, [], items=items)        # the decree page says 'CBC' (English): the Arabic list must not be matched against it
-        self.assertEqual((out, b['status'], b['reason_code'], edits), ({'SKIPPED': 1}, 'SKIPPED', 'ABOVE_LIST_NOT_RECORDED', []))
-        self.assertEqual({l['item_name']: l['status'] for l in ln}, {'صورة دم كاملة': 'ABOVE_2017_LIST', 'شيء غريب': 'NOT_IN_2017_LIST'})
-        self.assertTrue(all(l['phase'] == 'diagnose' for l in ln)); self.assertEqual((b['value_before'], b['reason_detail']['live_lines'], b['reason_detail']['monitor_items']), (150.0, 1, 2))
-        self.assertEqual(ln[0]['dispensing_date'], '2026-03-01')
+    SEEN = [{'Item_Name': 'صورة دم كاملة', 'Quantity': 2, 'Price': 300, 'Dispensing_Date': '01/03/2026'}]
+    def test_a_line_only_the_monitor_saw_is_repriced_in_the_same_run(self):
+        out, b, ln, edits = self.go({'7': ('CBC', 300.0, '2')}, [], items=self.SEEN)
+        self.assertEqual((out, b['status'], len(edits)), ({'DONE': 1}, 'DONE', 1))
+    def test_a_site_that_differs_from_the_monitor_is_not_edited(self):
+        out, b, ln, edits = self.go({'7': ('CBC', 150.0, '2')}, [], items=self.SEEN)
+        self.assertEqual((b['status'], b['reason_code'], edits), ('SKIPPED', 'CHANGED_SINCE_RECORDED', []))
     def test_items_missing_from_the_2017_list(self):
         out, b, ln, _ = self.go({'8': ('Mystery', 40.0)}, [], items=[{'Item_Name': 'شيء غريب', 'Quantity': 1, 'Price': 40}])
         self.assertEqual(b['reason_code'], 'ITEMS_NOT_IN_2017_LIST')

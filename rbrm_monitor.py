@@ -3,6 +3,7 @@
 import argparse, datetime as dt, os, re
 from bs4 import BeautifulSoup
 import rbrm_core as C
+import rbrm_owner_prices as O
 import sf_receipt_sync as S
 import supabase_client as db
 
@@ -47,20 +48,17 @@ def judge(bill, code, notes, details, cat, oos=frozenset()):
     return "REPRICED_AWAITING_RESUBMIT" if float(bill["reduction"] or 0) > C.TOL else "ALREADY_COMPLIANT"
 
 def fill(bill, items, cat, dry):
-    """A discovered bill has no lines yet: store the lines priced above the 2017 list."""
-    lines = []
-    for i in items:
-        e = cat.get(C.norm(i["Item_Name"], False)); qty = float(i["Quantity"]) or 1; unit = float(i["Price"]) / qty
-        if not e or unit <= e["price_2017"] + C.TOL / qty: continue
-        m = re.search(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", i.get("Dispensing_Date") or "")
-        lines.append({"receipt_id": bill["receipt_id"], "line_no": len(lines) + 1, "dispensing_date": f"{m[3]}-{int(m[2]):02d}-{int(m[1]):02d}" if m else None,
-                      "item_name": i["Item_Name"], "service_code": e["code"], "qty": qty, "unit_2023": round(unit, 2), "price_2017": e["price_2017"]})
-    if not lines or len(lines) <= (bill.get("lines_count") or 0): return      # never shrink what was recorded
-    old = sum(x["qty"] * x["unit_2023"] for x in lines); new = sum(x["qty"] * x["price_2017"] for x in lines)
-    totals = {"lines_count": len(lines), "value_2023": round(old, 2), "value_2017": round(new, 2), "reduction": round(old - new, 2)}
+    """Record every line priced above the 2017 list, also on a bill that already has some lines."""
+    old = []
+    if (bill.get("lines_count") or 0) and not dry:
+        old = db.select("rbrm_lines", filters={"receipt_id": f"eq.{bill['receipt_id']}"}, order="line_no", limit=1000)
+    lines, changed = O.merge(old, items, cat)
+    # never shrink what was recorded (an upsert would leave stale rows behind; the repricing worker does removals)
+    if not changed or len(lines) < max(len(old), bill.get("lines_count") or 0) or not lines: return
+    totals = O.totals(lines)
     bill.update(totals)
     if not dry:
-        db.upsert("rbrm_lines", lines, "receipt_id,line_no")
+        db.upsert("rbrm_lines", [{"receipt_id": bill["receipt_id"], **x} for x in lines], "receipt_id,line_no")
         db.update("rbrm_bills", bill["receipt_id"], totals, "receipt_id")
 
 def login(account):
@@ -90,12 +88,12 @@ def check_decree(smc, found, bills, cat, site, dry, n, oos=frozenset()):
         else: db.update("rbrm_bills", rid, {"state": st, "site": {**(b.get("site") or {}), **row, "notes": notes, "account": site, "category": C.classify(notes[-1]) if notes else None, "unknown_services": b.get("unknown_services", []), **seen}, "latest_note": notes[-1] if notes else None, "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}, "receipt_id")
 
 def catalogue():
-    return C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")])
+    return O.apply(C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")]))
 
 def out_of_scope():
     """services the owner marked as having no 2017 price; the table may not exist yet (then nothing is excluded)"""
-    try: return frozenset(r["name_key"] for r in every("rbrm_out_of_scope_services", "name_key"))
-    except Exception: return frozenset()
+    try: return O.EXCLUDED_KEYS | {r["name_key"] for r in every("rbrm_out_of_scope_services", "name_key")}
+    except Exception: return O.EXCLUDED_KEYS
 
 def main():
     ap = argparse.ArgumentParser()

@@ -63,7 +63,7 @@ def plan(a):
 
 def shard(a):
     decrees = json.load(open(PLAN))["shards"][a.site][a.shard - 1]
-    cat, bills = M.catalogue(), M.every("rbrm_bills", "receipt_id")
+    cat, oos, bills = M.catalogue(), M.out_of_scope(), M.every("rbrm_bills", "receipt_id")
     known, groups = {b["receipt_id"] for b in bills}, {}
     for b in bills:
         if b["state"] != "APPROVED": groups.setdefault(b["decree_number"], []).append(b)
@@ -85,7 +85,7 @@ def shard(a):
                               "site": {**row, "notes": notes, "patient_name": p["patient_name"], "account": a.site}} for r, (_, notes, row) in refused.items()]
                     saved = [{**s, "state": "OUTSTANDING"} for s in stubs] if a.dry_run else db.insert_many("rbrm_bills", stubs)
                     n["new"] += len(saved); todo += saved
-            M.check_decree(smc, found, todo, cat, a.site, a.dry_run, n)
+            M.check_decree(smc, found, todo, cat, a.site, a.dry_run, n, oos)
             n["decrees"] += 1
         except S.FetchFailed: raise
         except Exception as e:

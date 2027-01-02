@@ -14,6 +14,7 @@ import contextlib, csv, datetime as dt, io, json, logging, math, os, sys, time
 import requests
 import re
 import rbrm_core as C
+import rbrm_owner_prices as O
 
 if not os.environ.get('SMC_BASE_URL'): os.environ.pop('SMC_BASE_URL', None)     # an unset secret arrives as ''
 
@@ -75,7 +76,8 @@ def items_of(job, nid, lines):
     out = []
     for l in lines:
         qty, cur, new = float(l['qty']), float(l['unit_2023']), float(l['price_2017'])
-        if qty <= 0 or not qty.is_integer() or new <= 0 or cur <= new: raise ValueError(f"line {l['line_no']}: unusable quantity or price")
+        if cur <= new and new > 0: continue                       # nothing to lower: must not block the bill's other lines
+        if qty <= 0 or not qty.is_integer() or new <= 0: raise ValueError(f"line {l['line_no']}: unusable quantity or price")
         out.append(R.Item(row_no=l['line_no'], decree=str(job['decree_number']), bill=str(job['receipt_id']), nid=nid,
                           date=str(l.get('dispensing_date') or '')[:10], name=l['item_name'] or '', code=str(l['service_code']),
                           qty=int(qty), cur=cur, new=new, warn=''))
@@ -98,6 +100,7 @@ def load_catalog(db):
         rows = db.get_all('rbrm_catalog?select=service_code,name_ar,price_2017&order=service_code')
         CATALOG.clear()
         CATALOG.update(C.catalog([{'code': r['service_code'], 'name': r['name_ar'], 'price_2017': float(r['price_2017'])} for r in rows]))
+        O.apply(CATALOG)
         print(f'{len(CATALOG)} 2017-list name(s) loaded', flush=True)
     except Exception as e:
         print('2017 list not loaded:', type(e).__name__, flush=True)
@@ -107,6 +110,7 @@ def load_catalog(db):
         print(f'{len(OUT_OF_SCOPE)} out-of-scope service name(s) loaded', flush=True)
     except Exception as e:
         print('out-of-scope list not loaded (run rbrm_unpriced_services.sql):', type(e).__name__, flush=True)
+    OUT_OF_SCOPE.update(O.EXCLUDED_KEYS)
 
 
 def reason_of(rows, warning=False):
@@ -284,8 +288,16 @@ def one(db, job, run_id, apply):
         db.patch(where, {**head, 'status': status, 'message': message, 'apply_requested': False, 'reason_code': reason, 'reason_detail': detail}); return status
 
     if bill.get('state') != 'OUTSTANDING': return stop('SKIPPED', 'لم تعد الفاتورة تحتاج إعادة تسعير', 'NOT_OUTSTANDING')
+    recorded = PRE['lines'].pop(rid, None) or db.get(f'rbrm_lines?receipt_id=eq.{rid}&order=line_no')
+    if CATALOG:      # add what the bill still shows above the list (new prices, lines missed earlier) in THIS run, not the next one
+        merged, changed = O.merge(recorded, site.get('items') or [], CATALOG)
+        if changed:
+            db.delete(f'rbrm_lines?receipt_id=eq.{rid}')
+            recorded = [{'receipt_id': rid, **l} for l in merged]
+            if recorded: db.post('rbrm_lines', recorded)
+            db.patch(f'rbrm_bills?receipt_id=eq.{rid}', O.totals(merged))
     try:
-        items = items_of(job, str(bill.get('national_id') or ''), PRE['lines'].pop(rid, None) or db.get(f'rbrm_lines?receipt_id=eq.{rid}&order=line_no'))
+        items = items_of(job, str(bill.get('national_id') or ''), recorded)
     except ValueError as e:
         if not str(e).startswith('no lines'): return stop('SKIPPED', str(e), 'UNUSABLE_LINE', {'note': str(e)})
         try: seen = quiet(R.fetch_bill_page, decree, rid)
