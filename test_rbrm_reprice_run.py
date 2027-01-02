@@ -216,6 +216,13 @@ class Why(unittest.TestCase):
         b = db.t['rbrm_reprice_bills'][0]
         self.assertEqual((b['reason_code'], b['reason_detail']['recorded_drop'], b['reason_detail']['actual_drop']), ('REPRICED', 300.0, 200.0))
 
+class Alias(NameRules):
+    """the recorded Arabic line and the decree page's English line are one line: repriced once, no ITEM_NOT_FOUND"""
+    def test_creatinine_is_counted_once(self):
+        out, cost, db = self.go({'9': ('creatinine clearance', 70.0)}, [('1', 'كريتانيين بالسيروم')])
+        self.assertEqual((out, cost), ({'DONE': 1}, {'9': 25.0}))
+
+
 class Repeated(unittest.TestCase):
     """one recorded line, the same service several times on the bill"""
     def test_every_line_of_the_same_service_is_repriced(self):

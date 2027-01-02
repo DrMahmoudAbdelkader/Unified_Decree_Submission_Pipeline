@@ -23,6 +23,8 @@ PRICES = {
 EXCLUDED = ("عينه صغرى", "جهاز مسح ذرى بوزيترونى", "مسح ذرى بوزيترونى", "اخذ عينه تحت الاشعه", "صبغ مناعى", "بذل نخاع من النسيج")
 # decree-page (English) names whose cap the owner applied by hand: every line with that name above the cap is lowered
 SITE_CAPS = {"CBC": 55, "T. Bilirubin": 25, "D. Bilirubin": 25, "blood gases": 140}
+# decree-page name -> the portal (Arabic) names of the SAME line: a name rule on it must stand in for that recorded line, never add to it
+SITE_ALIASES = {"creatinine clearance": tuple(n for n, (code, _) in PRICES.items() if code == "514")}
 EXCLUDED_KEYS = frozenset(C.norm(n, False) for n in EXCLUDED)
 
 

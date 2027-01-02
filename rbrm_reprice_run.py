@@ -220,6 +220,9 @@ def load_name_rules(db):
     try:
         for r in db.get_all('rbrm_reprice_name_rules?select=site_name,new_unit,excel_names&active=eq.true&order=site_name'):
             RULES[R.norm_name(r['site_name'])] = {'new': float(r['new_unit']), 'excel': {R.norm_name(x) for x in (r.get('excel_names') or [])}}
+        for site_name, names in O.SITE_ALIASES.items():
+            rule = RULES.get(R.norm_name(site_name))
+            if rule: rule['excel'] |= {R.norm_name(x) for x in names}
         print(f'{len(RULES)} name rule(s) loaded', flush=True)
     except Exception as e:
         print('name rules not loaded:', type(e).__name__, flush=True)
