@@ -1,11 +1,11 @@
 name: Refused bills repricing monitor
-# plan (1 job) -> read (up to 20 parallel SMC sessions, half per site) -> finish. READ-ONLY on the SMC site.
+# plan (1 job) -> read (up to 20 parallel SMC sessions, shared between the sites by their work) -> finish. READ-ONLY on the SMC site.
 on:
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
     inputs:
-      sessions: {description: 'Parallel sessions in total (2-20), half per site', default: '20'}
+      sessions: {description: 'Parallel sessions in total (2-20), shared between the sites by their work', default: '20'}
       limit: {description: 'TEST: decrees per session (0 = all)', default: '3'}
       dry_run: {description: 'Write nothing', type: boolean, default: true}
 concurrency: rbrm-monitor
