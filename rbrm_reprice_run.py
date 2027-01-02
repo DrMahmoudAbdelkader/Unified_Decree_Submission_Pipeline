@@ -142,6 +142,7 @@ def diagnose(db, job, head, where, site_rows, why, monitor_items, checked_at):
         except (TypeError, ValueError): continue
         e = CATALOG.get(C.norm(it.get('Item_Name') or '', False))
         if not CATALOG: verdict = 'LIST_NOT_LOADED'
+        elif not e and (str(it.get('Unit') or 'N/A').strip() != 'N/A' or 'مستلزمات' in str(it.get('Item_Name'))): verdict = 'NOT_A_SERVICE'
         elif not e: verdict = 'NOT_IN_2017_LIST'
         elif total / qty > e['price_2017'] + C.TOL / qty: verdict = 'ABOVE_2017_LIST'
         else: verdict = 'AT_OR_BELOW_2017_LIST'
@@ -159,10 +160,28 @@ def diagnose(db, job, head, where, site_rows, why, monitor_items, checked_at):
     live = round(sum(num(s.cost) or 0 for s in site_rows if s.cost == s.cost), 2) if site_rows else None
     db.delete(f"rbrm_reprice_lines?bill_id=eq.{job['id']}&phase=eq.diagnose")
     if lines: db.post('rbrm_reprice_lines', lines)
+    rid = str(job['receipt_id'])
+    if code == 'ALREADY_AT_OR_BELOW_LIST': settle(db, rid, 'ALREADY_COMPLIANT')
+    elif code == 'ABOVE_LIST_NOT_RECORDED': record_lines(db, rid, [l for l in lines if l['status'] == 'ABOVE_2017_LIST'])
     db.patch(where, {**head, 'status': 'SKIPPED', 'reason_code': code, 'lines_expected': 0, 'lines_issues': 0, 'value_before': live, 'value_after': live,
                      'reason_detail': {'lines': counts, 'live_lines': len(site_rows or []), 'monitor_items': len(monitor_items), 'monitor_checked_at': checked_at, 'note': why},
                      'message': f"{code}: " + ', '.join(f'{k}={v}' for k, v in sorted(counts.items())), 'apply_requested': False, 'preview_at': now()})
     return 'SKIPPED'
+
+
+def settle(db, rid, state):
+    """move a bill out of "needs repricing" as soon as the site has proved it (the monitor later confirms or corrects)"""
+    db.patch(f'rbrm_bills?receipt_id=eq.{rid}&state=eq.OUTSTANDING', {'state': state, 'checked_at': now()})
+
+
+def record_lines(db, rid, lines):
+    """items above the list that were never recorded: record them, so the next run can reprice them"""
+    rows = [{'receipt_id': rid, 'line_no': i, 'dispensing_date': l['dispensing_date'], 'item_name': l['item_name'], 'service_code': l['item_code'], 'qty': l['qty'],
+             'unit_2023': round(l['cost_before'] / l['qty'], 2), 'price_2017': round(l['expected_after'] / l['qty'], 2)} for i, l in enumerate(lines, 1)]
+    old, new = sum(l['cost_before'] for l in lines), sum(l['cost_after'] for l in lines)
+    db.delete(f'rbrm_lines?receipt_id=eq.{rid}')
+    db.post('rbrm_lines', rows)
+    db.patch(f'rbrm_bills?receipt_id=eq.{rid}', {'lines_count': len(rows), 'value_2023': round(old, 2), 'value_2017': round(new, 2), 'reduction': round(old - new, 2)})
 
 
 def load_code_names(db):
@@ -295,6 +314,7 @@ def one(db, job, run_id, apply):
         db.patch(where, {**head, 'reason_code': code, 'reason_detail': why, 'result': result, 'lines_expected': len(items), 'lines_issues': issues, 'value_before': total, 'status': status,
                          'message': warning or ('ALREADY_AT_NEW_PRICE: كل البنود بالموقع بالسعر الجديد بالفعل - لا حاجة للتعديل (حدّث حالة الفاتورة)' if code == 'ALREADY_AT_NEW_PRICE' else f'{result}: {issues} issue(s)' if issues else result), 'apply_requested': False,
                          'lines_repriced': count(R.S_DRY), 'value_after': num(total - drop), 'preview': {'lines': before}, 'preview_at': now()})
+        if code == 'ALREADY_AT_NEW_PRICE' and not issues: settle(db, rid, 'REPRICED_AWAITING_RESUBMIT')
         return status
 
     if not apply:
@@ -341,6 +361,7 @@ def one(db, job, run_id, apply):
             patch.update(value_before=old[0]['value_before'], lines_repriced=ok + sum(o['lines_repriced'] or 0 for o in old))
             for o in old: db.patch(f"rbrm_reprice_bills?id=eq.{o['id']}", {'status': 'SKIPPED', 'message': 'دمجت في محاولة لاحقة'})
     db.patch(where, patch)
+    if status == 'DONE' or (code == 'ALREADY_AT_NEW_PRICE' and not issues): settle(db, rid, 'REPRICED_AWAITING_RESUBMIT')
     return status
 
 
