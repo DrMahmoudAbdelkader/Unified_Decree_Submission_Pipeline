@@ -52,4 +52,15 @@ class Record(unittest.TestCase):
             days = {T.extra(ctx, [], dt.date(2027, 1, d))[0]["site"]["account"] for d in (2, 3)}
         self.assertEqual(days, {"new", "old"})
 
+class Cards(unittest.TestCase):
+    def found(self, *bills): return {r: (c, [], {"value": v}) for r, c, v in bills}
+    def test_a_refused_status_on_a_review_card_is_under_review(self):
+        out, moved, unclear = T.on_cards(self.found(("1", "R00", 310.0), ("2", "R00", 99.0)), [["A01", 310.0]])
+        self.assertEqual((out["1"][0], out["2"][0], moved, unclear), ("A01", "R00", 1, 0))
+    def test_two_bills_one_card_row_is_not_guessed(self):
+        self.assertEqual(T.on_cards(self.found(("1", "R00", 310.0), ("2", "R00", 310.0)), [["A0", 310.0]])[1:], (0, 2))
+    def test_the_row_of_an_already_reviewed_twin_is_not_reused(self):
+        self.assertEqual(T.on_cards(self.found(("1", "R00", 310.0), ("2", "A01", 310.0)), [["A01", 310.0]])[1:], (0, 1))
+
+
 if __name__ == "__main__": unittest.main()

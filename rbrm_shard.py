@@ -51,9 +51,16 @@ def split(weights, n):
     return [b for b in bins if b]
 
 def plan(a):
-    listed, errors = {}, []
+    listed, review, errors = {}, {}, []
     for site in SITES:
-        try: listed[site] = set(dashboard(M.login(site)))
+        try:
+            smc = M.login(site)
+            listed[site] = set(dashboard(smc))
+            try:
+                review[site] = T.cards(smc, S.cairo_today())
+                print(f"{site}: review cards read, {sum(f != 'R01' for v in review[site].values() for f, _ in v)} bills under review")
+            except (Exception, SystemExit) as e:
+                errors.append(f"{site}: review cards not read, bills under review may show as refused ({str(e)[:150]})")
         except (Exception, SystemExit) as e:
             listed[site] = set(); errors.append(f"{site}: dashboard not read, new refused bills were not looked for there ({str(e)[:150]})")
     if len(errors) == 2: raise SystemExit("\n".join(errors))
@@ -68,12 +75,13 @@ def plan(a):
         print(f"{site}: {len(weights)} decrees over {len(parts)} session(s): {[len(p) for p in shards[site]]}")
     for e in errors: print("::warning::" + e)
     matrix = [{"site": s, "shard": i + 1} for s in SITES for i in range(len(shards[s]))]
-    json.dump({"shards": shards, "errors": errors}, open(PLAN, "w"))
+    json.dump({"shards": shards, "review": review, "errors": errors}, open(PLAN, "w"))
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write(f"count={len(matrix)}\nmatrix={json.dumps(matrix)}\n")
 
 def shard(a):
-    decrees = json.load(open(PLAN))["shards"][a.site][a.shard - 1]
+    planned = json.load(open(PLAN))
+    decrees, review = planned["shards"][a.site][a.shard - 1], planned.get("review", {}).get(a.site, {})
     cat, oos, bills = M.catalogue(), M.out_of_scope(), M.every("rbrm_bills", "receipt_id")
     known, groups = {b["receipt_id"] for b in bills}, {}
     for b in bills:
@@ -82,12 +90,14 @@ def shard(a):
     decrees = T.unread_first(ctx, decrees) if ctx.on else decrees
     time.sleep(random.uniform(0, a.stagger))                      # the sessions do not all log in in the same second
     smc = M.login(a.site)
-    n = {"decrees": 0, "read": 0, "missing": 0, "undecided": 0, "new": 0, "failed": 0}
+    n = {"decrees": 0, "read": 0, "missing": 0, "undecided": 0, "new": 0, "failed": 0, "on_review": 0, "review_unclear": 0}
     patients = None
     for decree in decrees:
         try:
             found = M.receipts(smc, decree)
             if found is None: n["failed"] += 1; continue
+            found, moved, unclear = T.on_cards(found, review.get(str(decree), []))
+            n["on_review"] += moved; n["review_unclear"] += unclear
             refused = {r: v for r, v in found.items() if r not in known and v[0].upper().startswith("R")}
             todo = list(groups.get(decree, []))
             if refused:

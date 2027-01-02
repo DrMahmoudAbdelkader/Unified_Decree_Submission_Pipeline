@@ -9,6 +9,36 @@ import rbrm_core as C, rbrm_owner_prices as O, supabase_client as db
 UNVERIFIED = ("NO_READING", "LINE_NOT_FOUND", "UNKNOWN_OLD_READING")
 RECHECK = UNVERIFIED + ("NOT_REPRICED",)
 SITES = ("new", "old")
+# dashboard cards of the bills under review; R01 is the returns card
+REVIEW_CARDS = {"A01": "مراجعة — طبيب", "A02": "مراجعة — صيدلي", "A0": "مراجعة — مالي وإداري"}
+
+def cards(smc, today):
+    """{decree: [[card, invoice value], ...]} of the review cards and the returns card (card rows carry no bill number)"""
+    out = {}
+    for flag in (*REVIEW_CARDS, "R01"):
+        rows, total = smc.card_rows(flag, dt.date(2000, 1, 1), today)
+        if len(rows) < total: raise RuntimeError(f"card {flag}: {total} bills but only {len(rows)} rows were read")
+        for r in rows:
+            if r.get("invoice_value") is not None: out.setdefault(str(r["decree"]), []).append([flag, float(r["invoice_value"])])
+    return out
+
+def on_cards(found, rows):
+    """A bill that was sent to review can keep its refusal status (R..) in the decree's receipt list; the review card is what
+    says where it is. Matched by decree + value, and only when the match cannot belong to another bill of the decree.
+    -> (found with those bills carrying the card's code, how many moved, how many could not be told apart)"""
+    out, moved, unclear = dict(found), 0, 0
+    same = lambda a, b: a is not None and abs(float(a) - b) < 0.005
+    for rid, (code, notes, row) in found.items():
+        value = row.get("value")
+        if not code.upper().startswith("R") or value is None: continue
+        review = sorted(f for f, v in rows if f != "R01" and same(value, v))
+        if not review: continue
+        twins = [c for c, _, r in found.values() if same(r.get("value"), float(value))]
+        free = len(review) - sum(c.upper().startswith("A") for c in twins)
+        if free < sum(c.upper().startswith("R") for c in twins) or any(f == "R01" and same(value, v) for f, v in rows):
+            unclear += 1; continue
+        out[rid] = (review[0], notes, {**row, "status": review[0], "status_text": REVIEW_CARDS[review[0]]}); moved += 1
+    return out, moved, unclear
 
 def page(table, order, columns="*", **f):
     out = []
