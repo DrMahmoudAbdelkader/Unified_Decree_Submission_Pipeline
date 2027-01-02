@@ -23,6 +23,7 @@ class T(unittest.TestCase):
             inserted.extend(r["receipt_id"] for r in rows)
             return [{**r, "state": "OUTSTANDING"} for r in rows]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(R.M, "login", Smc), mock.patch.object(R.M, "every", return_value=[]), \
+             mock.patch.object(R.T, "load", return_value=R.T.Context()), mock.patch.object(R.T, "refresh"), \
              mock.patch.object(R.M, "catalogue", return_value=R.M.C.catalog([{"code": "1", "name": "CBC", "price_2017": 50}])), \
              mock.patch.object(R.M, "receipts", lambda s, d: {"r" + d: ("R01", N, {})}), \
              mock.patch.object(R.db, "insert_many", insert), mock.patch.object(R.db, "upsert"), mock.patch.object(R.db, "update") as upd:

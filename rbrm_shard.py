@@ -6,6 +6,7 @@ READ-ONLY on the SMC site. Discovery and monitoring are ONE pass: each decree's 
 The plan holds decree numbers only (no patient data)."""
 import argparse, datetime as dt, glob, json, os, random, sys, time
 import rbrm_monitor as M
+import rbrm_trace as T
 import sf_receipt_sync as S
 import supabase_client as db
 
@@ -51,7 +52,9 @@ def plan(a):
     if len(errors) == 2: raise SystemExit("\n".join(errors))
     per = max(1, min(a.sessions, 20) // 2)
     shards = {}
-    for site, weights in assign(M.every("rbrm_bills", "receipt_id"), listed).items():
+    bills = M.every("rbrm_bills", "receipt_id")
+    ctx = T.load()
+    for site, weights in assign(bills + (T.extra(ctx, bills) if ctx.on else []), listed).items():
         parts = split(weights, per)
         shards[site] = [p[:a.limit] if a.limit else p for p in parts]
         print(f"{site}: {len(weights)} decrees over {len(parts)} session(s): {[len(p) for p in shards[site]]}")
@@ -67,6 +70,7 @@ def shard(a):
     known, groups = {b["receipt_id"] for b in bills}, {}
     for b in bills:
         if b["state"] != "APPROVED": groups.setdefault(b["decree_number"], []).append(b)
+    ctx = T.load()
     time.sleep(random.uniform(0, a.stagger))                      # the sessions do not all log in in the same second
     smc = M.login(a.site)
     n = {"decrees": 0, "read": 0, "missing": 0, "undecided": 0, "new": 0, "failed": 0}
@@ -86,6 +90,7 @@ def shard(a):
                     saved = [{**s, "state": "OUTSTANDING"} for s in stubs] if a.dry_run else db.insert_many("rbrm_bills", stubs)
                     n["new"] += len(saved); todo += saved
             M.check_decree(smc, found, todo, cat, a.site, a.dry_run, n, oos)
+            T.record(smc, decree, found, ctx.watch.get(str(decree), set()) | {b["receipt_id"] for b in todo}, ctx, a.site, a.dry_run)
             n["decrees"] += 1
         except S.FetchFailed: raise
         except Exception as e:
@@ -106,6 +111,8 @@ def finish(a):
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write(text + "\n" + "".join(f"- {e}\n" for e in p["errors"]))
+    try: T.refresh()
+    except Exception as e: print("::warning::tracing snapshot not refreshed:", type(e).__name__)
     if len(files) < wanted or total.get("failed") or p["errors"]: sys.exit(1)
 
 def main(argv=None):
