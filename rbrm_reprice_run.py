@@ -83,6 +83,7 @@ def items_of(job, nid, lines):
     return out
 
 
+OUT_OF_SCOPE = set()   # normalised names the owner decided have NO 2017 price (rbrm_out_of_scope_services): never repriced, never "unknown"
 CATALOG = {}      # normalised name -> {'code', 'price_2017'}: the 2017 list, used only to EXPLAIN bills that have no recorded line
 
 
@@ -100,6 +101,12 @@ def load_catalog(db):
         print(f'{len(CATALOG)} 2017-list name(s) loaded', flush=True)
     except Exception as e:
         print('2017 list not loaded:', type(e).__name__, flush=True)
+    OUT_OF_SCOPE.clear()
+    try:
+        OUT_OF_SCOPE.update(r['name_key'] for r in db.get_all('rbrm_out_of_scope_services?select=name_key'))
+        print(f'{len(OUT_OF_SCOPE)} out-of-scope service name(s) loaded', flush=True)
+    except Exception as e:
+        print('out-of-scope list not loaded (run rbrm_unpriced_services.sql):', type(e).__name__, flush=True)
 
 
 def reason_of(rows, warning=False):
@@ -143,6 +150,7 @@ def diagnose(db, job, head, where, site_rows, why, monitor_items, checked_at):
         e = CATALOG.get(C.norm(it.get('Item_Name') or '', False))
         if not CATALOG: verdict = 'LIST_NOT_LOADED'
         elif not e and (str(it.get('Unit') or 'N/A').strip() != 'N/A' or 'مستلزمات' in str(it.get('Item_Name'))): verdict = 'NOT_A_SERVICE'
+        elif not e and C.norm(it.get('Item_Name') or '', False) in OUT_OF_SCOPE: verdict = 'OUT_OF_SCOPE'
         elif not e: verdict = 'NOT_IN_2017_LIST'
         elif total / qty > e['price_2017'] + C.TOL / qty: verdict = 'ABOVE_2017_LIST'
         else: verdict = 'AT_OR_BELOW_2017_LIST'

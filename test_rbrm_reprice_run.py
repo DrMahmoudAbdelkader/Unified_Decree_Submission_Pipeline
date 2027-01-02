@@ -1,4 +1,5 @@
 import tempfile, unittest
+import rbrm_core as C
 from unittest import mock
 import rbrm_reprice_run as W
 R = W.R
@@ -157,12 +158,12 @@ class Why(unittest.TestCase):
     """a bill that cannot be repriced must say WHY (reason_code + the lines judged against the 2017 list), without the site being edited.
     The 2017 list is Arabic: the judgement uses the monitor's stored items (Arabic names), not the English decree-page names."""
     CAT = [{'service_code': '1', 'name_ar': 'صورة دم كاملة', 'price_2017': 50}]
-    def go(self, live, lines, expected=(None, None), cat=None, items=()):
+    def go(self, live, lines, expected=(None, None), cat=None, items=(), oos=()):
         cost = {k: v[1] for k, v in live.items()}
         page = lambda d, r: [R.SiteRow(k, v[0], v[2] if len(v) > 2 else '1', cost[k], '2026-03-01') for k, v in live.items()]
         edits = []
         def edit(d, r, m): edits.append(m); return True, 'ok', ''
-        db = DB(rbrm_reprice_runs=[{'id': 1, 'mode': 'apply', 'status': 'requested'}], rbrm_catalog=self.CAT if cat is None else cat, rbrm_reprice_name_rules=[],
+        db = DB(rbrm_reprice_runs=[{'id': 1, 'mode': 'apply', 'status': 'requested'}], rbrm_catalog=self.CAT if cat is None else cat, rbrm_reprice_name_rules=[], rbrm_out_of_scope_services=[{'name_key': k} for k in oos],
                 rbrm_reprice_bills=[{'id': 1, 'run_id': 1, 'status': 'QUEUED', 'apply_requested': True, 'receipt_id': '9', 'decree_number': '5',
                                      'expected_before': expected[0], 'expected_after': expected[1]}],
                 rbrm_bills=[{'receipt_id': '9', 'state': 'OUTSTANDING', 'national_id': '', 'checked_at': '2027-01-01T03:00:00', 'site': {'items': list(items)}}], rbrm_lines=lines)
@@ -184,6 +185,11 @@ class Why(unittest.TestCase):
     def test_everything_already_at_or_below_the_list(self):
         out, b, ln, _ = self.go({'7': ('CBC', 50.0)}, [], items=[{'Item_Name': 'صورة دم كاملة', 'Quantity': 1, 'Price': 50}])
         self.assertEqual(b['reason_code'], 'ALREADY_AT_OR_BELOW_LIST')
+    def test_out_of_scope_services_do_not_block_a_bill(self):
+        its = [{'Item_Name': 'شيء غريب', 'Quantity': 1, 'Price': 40}, {'Item_Name': 'صورة دم كاملة', 'Quantity': 1, 'Price': 50}]
+        out, b, ln, _ = self.go({'8': ('Mystery', 40.0)}, [], items=its, oos=[C.norm('شيء غريب', False)])
+        self.assertEqual(b['reason_code'], 'ALREADY_AT_OR_BELOW_LIST')
+        self.assertEqual({l['item_name']: l['status'] for l in ln}, {'شيء غريب': 'OUT_OF_SCOPE', 'صورة دم كاملة': 'AT_OR_BELOW_2017_LIST'})
     def test_the_monitor_has_no_items(self):
         out, b, ln, _ = self.go({}, [], items=[])
         self.assertEqual((b['reason_code'], ln), ('MONITOR_HAS_NO_ITEMS', []))

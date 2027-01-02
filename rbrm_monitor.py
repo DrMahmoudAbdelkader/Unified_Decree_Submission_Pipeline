@@ -29,8 +29,9 @@ def receipts(smc, decree):
         notes[rid] = [p for p in parts if p]
     return {x["receipt_id"]: (x["status"], notes.get(x["receipt_id"], []), x) for x in rows}
 
-def judge(bill, code, notes, details, cat):
-    """-> new state, or None when it cannot be decided (the stored state is kept)."""
+def judge(bill, code, notes, details, cat, oos=frozenset()):
+    """-> new state, or None when it cannot be decided (the stored state is kept).
+    oos = normalised names of services the owner decided have NO 2017 price (table rbrm_out_of_scope_services): they are not "unknown" any more."""
     first = C.state(code, notes, 1)
     if first != "OUTSTANDING": return first
     d = details()
@@ -38,7 +39,7 @@ def judge(bill, code, notes, details, cat):
     items = [(i["Item_Name"], float(i["Quantity"]) or 1, float(i["Price"])) for i in d["items"]]
     p = C.price_bill(items, cat)
     # lab / scan lines carry no drug unit; medicines and supplies are not on the 2017 service list
-    unknown = [i["Item_Name"] for i in d["items"] if str(i.get("Unit") or "N/A").strip() == "N/A" and "مستلزمات" not in i["Item_Name"] and i["Item_Name"] in p["unmapped"]]
+    unknown = [i["Item_Name"] for i in d["items"] if str(i.get("Unit") or "N/A").strip() == "N/A" and "مستلزمات" not in i["Item_Name"] and i["Item_Name"] in p["unmapped"] and C.norm(i["Item_Name"], False) not in oos]
     bill["unknown_services"] = unknown
     if p["reduction"] > C.TOL or unknown: return "OUTSTANDING"
     if len(items) - len(p["unmapped"]) < bill["lines_count"]: return "OUTSTANDING"
@@ -69,7 +70,7 @@ def login(account):
     if not smc.login_retry(): raise SystemExit("SMC login failed: " + account)
     return smc
 
-def check_decree(smc, found, bills, cat, site, dry, n):
+def check_decree(smc, found, bills, cat, site, dry, n, oos=frozenset()):
     """Judge every tracked bill of ONE decree from its receipt list (`found`) and store the result."""
     for b in bills:
         rid = b["receipt_id"]
@@ -81,7 +82,7 @@ def check_decree(smc, found, bills, cat, site, dry, n):
             if d: fill(b, d["items"], cat, dry)
             if d: seen.update(header={k: v for k, v in d.items() if k != "items"}, items=d["items"])
             return d
-        st = judge(b, code, notes, details, cat)
+        st = judge(b, code, notes, details, cat, oos)
         if not st: n["undecided"] += 1; continue
         if code.upper().startswith("R") and not seen and not (b.get("site") or {}).get("items"): details()
         n["read"] += 1
@@ -91,12 +92,17 @@ def check_decree(smc, found, bills, cat, site, dry, n):
 def catalogue():
     return C.catalog([{"code": r["service_code"], "name": r["name_ar"], "price_2017": float(r["price_2017"])} for r in every("rbrm_catalog", "service_code,name_ar")])
 
+def out_of_scope():
+    """services the owner marked as having no 2017 price; the table may not exist yet (then nothing is excluded)"""
+    try: return frozenset(r["name_key"] for r in every("rbrm_out_of_scope_services", "name_key"))
+    except Exception: return frozenset()
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--site", default="new", choices=["new", "old"]); ap.add_argument("--shard", type=int, default=1); ap.add_argument("--of", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    cat = catalogue()
+    cat = catalogue(); oos = out_of_scope()
     groups = {}
     for b in every("rbrm_bills", "receipt_id"):
         if b["state"] != "APPROVED" and ((b.get("site") or {}).get("account") or "new") == a.site: groups.setdefault(b["decree_number"], []).append(b)
@@ -105,7 +111,7 @@ def main():
     smc = login(a.site)
     n = {"read": 0, "missing": 0, "undecided": 0}
     for decree in todo:
-        check_decree(smc, receipts(smc, decree), groups[decree], cat, a.site, a.dry_run, n)
+        check_decree(smc, receipts(smc, decree), groups[decree], cat, a.site, a.dry_run, n, oos)
     print(n, "decrees:", len(todo))
 
 if __name__ == "__main__": main()
