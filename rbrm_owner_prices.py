@@ -21,6 +21,8 @@ PRICES = {
 }
 # never repriced, never counted as an unknown service
 EXCLUDED = ("عينه صغرى", "جهاز مسح ذرى بوزيترونى", "مسح ذرى بوزيترونى", "اخذ عينه تحت الاشعه", "صبغ مناعى", "بذل نخاع من النسيج")
+# decree-page (English) names whose cap the owner applied by hand: every line with that name above the cap is lowered
+SITE_CAPS = {"CBC": 55, "T. Bilirubin": 25, "D. Bilirubin": 25, "blood gases": 140}
 EXCLUDED_KEYS = frozenset(C.norm(n, False) for n in EXCLUDED)
 
 

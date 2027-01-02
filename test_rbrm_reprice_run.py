@@ -137,7 +137,7 @@ class NameRules(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(R, BASE_DIR=tmp, SHARED_DIR=tmp, LEARNED_FILE=tmp + '/l', MANUAL_NAMES_FILE=tmp + '/m.csv', login=lambda: True,
                 fetch_bill_page=page, fetch_bill_list_info=lambda d, r: None, reprice_line=edit, read_edit_form_values=lambda d, r, p: (None, 1)):
             return W.run(db, 1), cost, db
-    SITE = {'7': ('SGOT,SGPT', 70.0), '8': ('A S T', 70.0), '9': ('creatinine clearance', 70.0), '10': ('Uric acid', 70.0), '11': ('Urea', 25.0), '12': ('CBC', 150.0)}
+    SITE = {'7': ('SGOT,SGPT', 70.0), '8': ('A S T', 70.0), '9': ('creatinine clearance', 70.0), '10': ('Uric acid', 70.0), '11': ('Urea', 25.0), '12': ('Unlisted test', 150.0)}
     def test_every_named_line_becomes_25_and_nothing_else_moves(self):
         out, cost, db = self.go(self.SITE, [('1', 'انزيمات كبد'), ('2', 'ايه اس تي'), ('3', 'حمض بوليك')])
         self.assertEqual(out, {'DONE': 1})
@@ -179,7 +179,7 @@ class Why(unittest.TestCase):
         out, b, ln, edits = self.go({'7': ('CBC', 300.0, '2')}, [], items=self.SEEN)
         self.assertEqual((out, b['status'], len(edits)), ({'DONE': 1}, 'DONE', 1))
     def test_a_site_that_differs_from_the_monitor_is_not_edited(self):
-        out, b, ln, edits = self.go({'7': ('CBC', 150.0, '2')}, [], items=self.SEEN)
+        out, b, ln, edits = self.go({'7': ('Unlisted test', 150.0, '2')}, [], items=self.SEEN)
         self.assertEqual((b['status'], b['reason_code'], edits), ('SKIPPED', 'CHANGED_SINCE_RECORDED', []))
     def test_items_missing_from_the_2017_list(self):
         out, b, ln, _ = self.go({'8': ('Mystery', 40.0)}, [], items=[{'Item_Name': 'شيء غريب', 'Quantity': 1, 'Price': 40}])
@@ -215,5 +215,26 @@ class Why(unittest.TestCase):
             self.assertEqual(W.run(db, 1), {'DONE': 1})
         b = db.t['rbrm_reprice_bills'][0]
         self.assertEqual((b['reason_code'], b['reason_detail']['recorded_drop'], b['reason_detail']['actual_drop']), ('REPRICED', 300.0, 200.0))
+
+class Repeated(unittest.TestCase):
+    """one recorded line, the same service several times on the bill"""
+    def test_every_line_of_the_same_service_is_repriced(self):
+        rows = [('1', 'Echo X', 55.0 * 0 + 150, '2026-10-12'), ('2', 'Echo X', 150.0, '2026-12-12'), ('3', 'Echo X', 70.0, '2026-12-26'),
+                ('4', 'Echo X', 50.0, '2026-11-03'), ('5', 'Other', 150.0, '2026-12-12'), ('6', 'CBC', 150.0, '2026-12-26')]
+        cost = {r[0]: r[2] for r in rows}
+        page = lambda d, r: [R.SiteRow(i, n, '1', cost[i], day) for i, n, _, day in rows]
+        def edit(d, r, m):
+            if not R.DRY_RUN: cost[m.site.pid] = m.item.new_total
+            return True, 'ok', ''
+        db = DB(rbrm_reprice_runs=[{'id': 1, 'mode': 'apply', 'status': 'requested'}], rbrm_catalog=[], rbrm_reprice_name_rules=[],
+                rbrm_reprice_bills=[{'id': 1, 'run_id': 1, 'status': 'QUEUED', 'apply_requested': True, 'receipt_id': '9', 'decree_number': '5'}],
+                rbrm_bills=[{'receipt_id': '9', 'state': 'OUTSTANDING', 'national_id': '', 'site': {}}],
+                rbrm_lines=[{'receipt_id': '9', 'line_no': 1, 'qty': 1, 'unit_2023': 150, 'price_2017': 55, 'item_name': 'Echo X', 'service_code': '1', 'dispensing_date': '2026-10-12'}])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(R, BASE_DIR=tmp, SHARED_DIR=tmp, LEARNED_FILE=tmp + '/l', MANUAL_NAMES_FILE=tmp + '/m.csv', login=lambda: True,
+                fetch_bill_page=page, fetch_bill_list_info=lambda d, r: None, reprice_line=edit, read_edit_form_values=lambda d, r, p: (cost[p], 1)):
+            W.CATALOG.clear()
+            self.assertEqual(W.run(db, 1), {'DONE': 1})
+        self.assertEqual(cost, {'1': 55.0, '2': 55.0, '3': 55.0, '4': 50.0, '5': 150.0, '6': 55.0})
+
 
 if __name__ == '__main__': unittest.main()

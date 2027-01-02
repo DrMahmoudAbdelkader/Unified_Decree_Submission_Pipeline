@@ -242,6 +242,25 @@ def apply_rules(items, site_rows, decree, rid, nid):
     return synth + pool
 
 
+def every_line(items, site_rows, decree, rid, nid):
+    """A bill repeats a service (other dates, other prices) and the recorded list may hold only one of them: every live line with the
+    same name as a priced one, still above that price, is repriced too.  -> items + one extra item per such line"""
+    matches, _ = R.match_items(items, site_rows, R.load_learned())
+    claimed, prices = {m.site.pid for m in matches if m.site}, {}
+    for m in matches:      # a price-only match says nothing certain about which NAME it is
+        if m.site and m.method not in ('PRICE_ONLY_ALREADY_NEW', 'PRICE_INTERCHANGEABLE'): prices.setdefault(m.site.name_key, set()).add(m.item.new)
+    prices.update({R.norm_name(k): {float(v)} for k, v in O.SITE_CAPS.items()})
+    extra = []
+    for k, s in enumerate(site_rows):
+        p = prices.get(s.name_key)
+        if s.pid in claimed or not p or len(p) != 1 or not s.qty or s.cost is None or s.cost != s.cost: continue
+        new, unit = next(iter(p)), s.cost / s.qty
+        if unit > new + 0.005:
+            extra.append(R.Item(row_no=2000 + k, decree=decree, bill=rid, nid=nid, date=s.date or '', name=s.name, code='SAME:' + s.name_key,
+                                qty=s.qty, cur=round(unit, 4), new=new, warn=''))
+    return items + extra
+
+
 def to_snapshot(rows):
     return [{'line': str(s.pid), 'name': s.name, 'qty': str(s.qty_text), 'cost': num(s.cost) if s.cost == s.cost else None, 'date': s.date}
             for s in rows]
@@ -302,10 +321,12 @@ def one(db, job, run_id, apply):
         if not str(e).startswith('no lines'): return stop('SKIPPED', str(e), 'UNUSABLE_LINE', {'note': str(e)})
         try: seen = quiet(R.fetch_bill_page, decree, rid)
         except Exception: seen = []                    # the live read is only extra information
-        return diagnose(db, job, head, where, seen, str(e), site.get('items') or [], bill.get('checked_at'))
+        items = every_line([], seen, decree, rid, str(bill.get('national_id') or ''))
+        if not items: return diagnose(db, job, head, where, seen, str(e), site.get('items') or [], bill.get('checked_at'))
     first_read = quiet(R.fetch_bill_page, decree, rid)
     before = to_snapshot(first_read)
     items = apply_rules(items, first_read, decree, rid, str(bill.get('national_id') or ''))
+    items = every_line(items, first_read, decree, rid, str(bill.get('national_id') or ''))
 
     def one_pass(read):
         start, bills_start = len(R._RUN_ITEMS), len(R._RUN_BILLS)
