@@ -21,22 +21,32 @@ class Context:
     def __init__(self):
         self.on, self.watch, self.prev, self.lines, self.todo, self.app = False, {}, {}, {}, set(), {}
 
+def within(table, order, columns, field, values, **f):
+    """page() for the rows whose `field` is one of `values` (None = every row)"""
+    if values is None: return page(table, order, columns, **f)
+    values, out = sorted(map(str, values)), []
+    for i in range(0, len(values), 150):
+        out += page(table, order, columns, **{**f, field: "in.(" + ",".join(values[i:i + 150]) + ")"})
+    return out
+
 def line_key(date, qty, total):
     return (str(date)[:10], float(qty), round(float(total), 2))
 
-def load():
+def load(decrees=None):
+    """decrees: only what ONE session needs (None = everything, for the plan)"""
     ctx = Context()
-    try: ctx.prev = {r["receipt_id"]: r for r in page("rbrm_trace", "receipt_id", "receipt_id,code,account")}
+    try: ctx.prev = {r["receipt_id"]: r for r in within("rbrm_trace", "receipt_id", "receipt_id,code,account", "decree_number", decrees)}
     except Exception as e:      # tracing SQL not installed yet: the monitor runs as before
         print("::warning::tracing off:", type(e).__name__); return ctx
     ctx.on = True
     columns = "line_key,receipt_id,decree_number,dispensing_date,item_name,qty,old_unit,new_unit,verdict"     # every session reads them all
-    for l in page("rbrm_local_lines", "line_key", columns):
+    for l in within("rbrm_local_lines", "line_key", columns, "decree_number", decrees):
         ctx.lines.setdefault(str(l["receipt_id"]), []).append(l)
         ctx.watch.setdefault(str(l["decree_number"]), set()).add(str(l["receipt_id"]))
-    for b in page("rbrm_bills", "receipt_id", "receipt_id,decree_number"):
+    for b in within("rbrm_bills", "receipt_id", "receipt_id,decree_number", "decree_number", decrees):
         ctx.watch.setdefault(str(b["decree_number"]), set()).add(str(b["receipt_id"]))
-    for a in page("rbrm_reprice_lines", "bill_id,line_no", "receipt_id,dispensing_date,qty,cost_before", phase="eq.apply", status="eq.REPRICED_OK"):
+    for a in within("rbrm_reprice_lines", "bill_id,line_no", "receipt_id,dispensing_date,qty,cost_before", "receipt_id",
+                    None if decrees is None else ctx.lines, phase="eq.apply", status="eq.REPRICED_OK"):
         if a.get("cost_before") is not None:
             ctx.app.setdefault(str(a["receipt_id"]), Counter())[line_key(a["dispensing_date"], a["qty"], a["cost_before"])] += 1
     accepted = {r for r, v in ctx.prev.items() if str(v["code"]).startswith("M")}
@@ -50,10 +60,10 @@ def extra(ctx, bills, today=None):
     """Decrees to visit only for tracing, each with the account to look on (a decree with a tracked bill already has one)."""
     have = {str(b["decree_number"]) for b in bills if b.get("state") != "APPROVED"}
     want = sorted(set(ctx.watch) - have - {"None", ""})
-    account = {}
-    for i in range(0, len(want), 150):
-        for r in page("audit_sf_receipts", "source_site,receipt_id", "decree_number,source_site", decree_number="in.(" + ",".join(want[i:i + 150]) + ")"):
-            account[str(r["decree_number"])] = r["source_site"]
+    account = {str(r["decree_number"]): r["source_site"]
+               for r in within("audit_sf_receipts", "source_site,receipt_id", "decree_number,source_site", "decree_number", want)}
+    for b in bills:                                  # an approved bill was read on a known account
+        if (b.get("site") or {}).get("account"): account[str(b["decree_number"])] = b["site"]["account"]
     for d in want:                                   # where a bill was actually found beats the ledger
         for rid in ctx.watch[d]:
             if (ctx.prev.get(rid) or {}).get("account"): account[d] = ctx.prev[rid]["account"]
@@ -86,6 +96,10 @@ def judge(lines, items, app):
             if l["verdict"] is None and take(l, field): l["verdict"] = verdict
     for l in changed: l["verdict"] = l["verdict"] or "LINE_NOT_FOUND"
     return changed
+
+def unread_first(ctx, decrees):
+    """if a session runs out of time, the next run reaches what it never read"""
+    return sorted(decrees, key=lambda d: all(r in ctx.prev for r in ctx.watch.get(str(d), ())))
 
 def record(smc, decree, found, ids, ctx, account, dry):
     if not ctx.on or dry: return

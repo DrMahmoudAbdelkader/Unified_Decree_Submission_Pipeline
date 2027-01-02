@@ -36,6 +36,13 @@ def assign(tracked, listed):
         out[min(SITES, key=lambda s: sum(out[s].values()))][d] = weight.get(d, 1)
     return out
 
+def sessions_per_site(weights, total):
+    """Sessions in proportion to each site's work, so both sites finish together. At least one for a site that has work."""
+    load = {s: sum(weights[s].values()) for s in SITES}
+    if not all(load.values()): return {s: total if load[s] else 0 for s in SITES}
+    first = min(total - 1, max(1, round(total * load["new"] / sum(load.values()))))
+    return {"new": first, "old": total - first}
+
 def split(weights, n):
     """Heaviest decree first onto the lightest session."""
     bins, load = [[] for _ in range(n)], [0] * n
@@ -50,12 +57,13 @@ def plan(a):
         except (Exception, SystemExit) as e:
             listed[site] = set(); errors.append(f"{site}: dashboard not read, new refused bills were not looked for there ({str(e)[:150]})")
     if len(errors) == 2: raise SystemExit("\n".join(errors))
-    per = max(1, min(a.sessions, 20) // 2)
     shards = {}
     bills = M.every("rbrm_bills", "receipt_id")
     ctx = T.load()
-    for site, weights in assign(bills + (T.extra(ctx, bills) if ctx.on else []), listed).items():
-        parts = split(weights, per)
+    work = assign(bills + (T.extra(ctx, bills) if ctx.on else []), listed)
+    per = sessions_per_site(work, max(2, min(a.sessions, 20)))
+    for site, weights in work.items():
+        parts = split(weights, per[site]) if per[site] else []
         shards[site] = [p[:a.limit] if a.limit else p for p in parts]
         print(f"{site}: {len(weights)} decrees over {len(parts)} session(s): {[len(p) for p in shards[site]]}")
     for e in errors: print("::warning::" + e)
@@ -70,7 +78,8 @@ def shard(a):
     known, groups = {b["receipt_id"] for b in bills}, {}
     for b in bills:
         if b["state"] != "APPROVED": groups.setdefault(b["decree_number"], []).append(b)
-    ctx = T.load()
+    ctx = T.load(decrees)
+    decrees = T.unread_first(ctx, decrees) if ctx.on else decrees
     time.sleep(random.uniform(0, a.stagger))                      # the sessions do not all log in in the same second
     smc = M.login(a.site)
     n = {"decrees": 0, "read": 0, "missing": 0, "undecided": 0, "new": 0, "failed": 0}

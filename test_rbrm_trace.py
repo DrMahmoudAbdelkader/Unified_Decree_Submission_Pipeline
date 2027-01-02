@@ -25,6 +25,18 @@ class Judge(unittest.TestCase):
         out = T.judge([line("LOCAL_REPRICED", "a"), line("NO_READING", "b")], [item(55)], {})
         self.assertEqual([(l["line_key"], l["verdict"]) for l in out], [("b", "LINE_NOT_FOUND")])
 
+class Scope(unittest.TestCase):
+    def test_a_session_asks_only_for_its_own_decrees(self):
+        with mock.patch.object(T.db, "select", return_value=[]) as sel:
+            T.load(["1", "2"])
+        asked = {c.args[0]: c.kwargs["filters"] for c in sel.call_args_list}
+        for t in ("rbrm_trace", "rbrm_local_lines", "rbrm_bills"): self.assertEqual(asked[t]["decree_number"], "in.(1,2)")
+        self.assertNotIn("rbrm_reprice_lines", asked)      # no plan bills here, nothing to ask
+
+    def test_unread_decrees_come_first(self):
+        ctx = T.Context(); ctx.watch = {"1": {"a"}, "2": {"b"}}; ctx.prev = {"a": {}}
+        self.assertEqual(T.unread_first(ctx, ["1", "2"]), ["2", "1"])
+
 class Record(unittest.TestCase):
     def test_writes_status_and_event_once(self):
         ctx = T.Context(); ctx.on = True; ctx.prev = {"9": {"code": "A01"}}

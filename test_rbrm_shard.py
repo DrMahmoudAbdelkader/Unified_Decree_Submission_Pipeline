@@ -17,6 +17,12 @@ class T(unittest.TestCase):
         self.assertEqual(sorted(sum(parts, [])), sorted(str(i) for i in range(103)))
         self.assertLessEqual(max(map(len, parts)) - min(map(len, parts)), 1)
 
+    def test_sessions_follow_the_work(self):
+        w = lambda a, b: {"new": {"d": a}, "old": {"d": b} if b else {}}
+        self.assertEqual(R.sessions_per_site(w(10322, 4223), 20), {"new": 14, "old": 6})
+        self.assertEqual(R.sessions_per_site(w(1000, 1), 20), {"new": 19, "old": 1})
+        self.assertEqual(R.sessions_per_site(w(5, 0), 20), {"new": 20, "old": 0})
+
     def test_whole_run(self):
         inserted, old = [], os.getcwd()
         def insert(t, rows):
