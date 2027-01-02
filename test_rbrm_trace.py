@@ -60,6 +60,9 @@ class Cards(unittest.TestCase):
         self.assertEqual(self.run_on([["A01", 5.0, ["11111111"]]], ("11111111", "R00", 310.0))[0], ["A01"])
     def test_value_match(self):
         self.assertEqual(self.run_on([["A0", 310.0, []]], ("1", "R00", 310.0), ("2", "R00", 99.0))[0], ["A0", "M0"])
+    def test_cards_drop_the_piasters(self):
+        self.assertEqual(self.run_on([["A01", 1440.0, []]], ("1", "R00", 1440.88))[0], ["A01"])
+        self.assertEqual(self.run_on([["A01", 1441.0, []]], ("1", "R00", 1440.88))[0], ["R00"])
     def test_on_no_card_is_accepted(self):
         self.assertEqual(self.run_on([], ("1", "R00", 310.0))[0], ["M0"])
     def test_absence_needs_both_accounts(self):

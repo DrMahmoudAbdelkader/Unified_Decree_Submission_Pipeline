@@ -25,6 +25,10 @@ def cards(smc, today):
             out.setdefault(str(r["decree"]), []).append([flag, None if v is None else float(v), r.get("refs") or []])
     return out
 
+def whole(value):
+    """The cards print the invoice value WITHOUT its piasters (1440.88 shows as 1440), so both sides are compared that way."""
+    return int(float(value) + 1e-6)
+
 def on_cards(found, rows, complete=False, why=None):
     """Where each open bill of ONE decree is now. The decree's receipt list can keep an old R../A.. status, the cards are current.
     1. by BILL NUMBER, when the card row carries it (the value may differ: a bill on P or R01 can be edited).
@@ -42,10 +46,10 @@ def on_cards(found, rows, complete=False, why=None):
                 at[rid] = (row[0], "bill_no"); left.remove(row); break
     by_value = {}
     for rid, v in open_.items():
-        if rid not in at and v[2].get("value") is not None: by_value.setdefault(round(float(v[2]["value"]), 2), []).append(rid)
+        if rid not in at and v[2].get("value") is not None: by_value.setdefault(whole(v[2]["value"]), []).append(rid)
     doubtful = set()
     for value, rids in by_value.items():
-        hits = [x for x in left if x[1] is not None and abs(x[1] - value) < 0.005]
+        hits = [x for x in left if x[1] is not None and whole(x[1]) == value]
         if not hits: continue
         if len(hits) >= len(rids) and len({x[0] for x in hits}) == 1:
             for rid, x in zip(rids, hits): at[rid] = (x[0], "value"); left.remove(x)
