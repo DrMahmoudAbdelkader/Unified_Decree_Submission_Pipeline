@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
       - run: pip install pandas openpyxl requests beautifulsoup4
-      - run: python -m unittest test_rbrm_core test_rbrm_monitor test_rbrm_shard
+      - run: python -m unittest test_rbrm_core test_rbrm_owner_prices test_rbrm_monitor test_rbrm_shard
       - id: plan
         run: python rbrm_shard.py plan --sessions ${{ inputs.sessions || 20 }} --limit ${{ inputs.limit || 0 }}
       - uses: actions/upload-artifact@v4
