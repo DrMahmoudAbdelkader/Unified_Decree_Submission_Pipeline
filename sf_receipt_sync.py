@@ -130,7 +130,8 @@ def parse_card_page(html):
         dec = digits(v[0])
         if not dec: continue
         rows.append({'decree': dec, 'patient_name': v[1], 'patient_id': digits(v[2]), 'decree_date': v[3],
-                     'decree_value': num(v[4]), 'invoice_value': num(v[5])})
+                     'decree_value': num(v[4]), 'invoice_value': num(v[5]),
+                     'refs': sorted(set(re.findall(r'(?<![\d.])\d{6,10}(?![\d.])', str(tr))))})   # a bill number, wherever the row carries it
     return {'rows': rows, 'page': int(m.group(1)) if m else 1, 'pages': int(m.group(2)) if m else 1,
             'total': int(t.group(1)) if t else len(rows)}
 

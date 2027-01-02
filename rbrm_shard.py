@@ -4,7 +4,7 @@ READ-ONLY on the SMC site. Discovery and monitoring are ONE pass: each decree's 
    python rbrm_shard.py shard  --site old --shard 1 [--dry-run]
    python rbrm_shard.py finish
 The plan holds decree numbers only (no patient data)."""
-import argparse, datetime as dt, glob, json, os, random, sys, time
+import argparse, collections, datetime as dt, glob, json, os, random, sys, time
 import rbrm_monitor as M
 import rbrm_trace as T
 import sf_receipt_sync as S
@@ -58,7 +58,7 @@ def plan(a):
             listed[site] = set(dashboard(smc))
             try:
                 review[site] = T.cards(smc, S.cairo_today())
-                print(f"{site}: review cards read, {sum(f != 'R01' for v in review[site].values() for f, _ in v)} bills under review")
+                print(f"{site}: cards read, {sum(x[0] in T.REVIEW_CARDS for v in review[site].values() for x in v)} bills under review")
             except (Exception, SystemExit) as e:
                 errors.append(f"{site}: review cards not read, bills under review may show as refused ({str(e)[:150]})")
         except (Exception, SystemExit) as e:
@@ -81,7 +81,9 @@ def plan(a):
 
 def shard(a):
     planned = json.load(open(PLAN))
-    decrees, review = planned["shards"][a.site][a.shard - 1], planned.get("review", {}).get(a.site, {})
+    decrees, read = planned["shards"][a.site][a.shard - 1], planned.get("review", {})
+    complete = all(s in read for s in SITES)                      # absence proves something only if both accounts were read
+    why = collections.Counter()
     cat, oos, bills = M.catalogue(), M.out_of_scope(), M.every("rbrm_bills", "receipt_id")
     known, groups = {b["receipt_id"] for b in bills}, {}
     for b in bills:
@@ -96,7 +98,7 @@ def shard(a):
         try:
             found = M.receipts(smc, decree)
             if found is None: n["failed"] += 1; continue
-            found, moved, unclear = T.on_cards(found, review.get(str(decree), []))
+            found, moved, unclear = T.on_cards(found, [r for s in SITES for r in read.get(s, {}).get(str(decree), [])], complete, why)
             n["on_review"] += moved; n["review_unclear"] += unclear
             refused = {r: v for r, v in found.items() if r not in known and v[0].upper().startswith("R")}
             todo = list(groups.get(decree, []))
@@ -116,6 +118,7 @@ def shard(a):
             n["failed"] += 1; print(f"::warning::decree {decree}: {type(e).__name__}: {str(e)[:150]}", flush=True)
         if (n["decrees"] + n["failed"]) % 25 == 0: print(f"  {n['decrees'] + n['failed']}/{len(decrees)}", flush=True)
     os.makedirs(RESULTS, exist_ok=True)
+    n.update(why)
     json.dump(n, open(f"{RESULTS}/result_{a.site}_{a.shard}.json", "w"))
     print(n)
 

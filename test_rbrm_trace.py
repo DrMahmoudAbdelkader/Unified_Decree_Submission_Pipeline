@@ -53,14 +53,23 @@ class Record(unittest.TestCase):
         self.assertEqual(days, {"new", "old"})
 
 class Cards(unittest.TestCase):
-    def found(self, *bills): return {r: (c, [], {"value": v}) for r, c, v in bills}
-    def test_a_refused_status_on_a_review_card_is_under_review(self):
-        out, moved, unclear = T.on_cards(self.found(("1", "R00", 310.0), ("2", "R00", 99.0)), [["A01", 310.0]])
-        self.assertEqual((out["1"][0], out["2"][0], moved, unclear), ("A01", "R00", 1, 0))
-    def test_two_bills_one_card_row_is_not_guessed(self):
-        self.assertEqual(T.on_cards(self.found(("1", "R00", 310.0), ("2", "R00", 310.0)), [["A0", 310.0]])[1:], (0, 2))
-    def test_the_row_of_an_already_reviewed_twin_is_not_reused(self):
-        self.assertEqual(T.on_cards(self.found(("1", "R00", 310.0), ("2", "A01", 310.0)), [["A01", 310.0]])[1:], (0, 1))
+    def run_on(self, rows, *bills, complete=True):
+        out, _, unclear = T.on_cards({r: (c, [], {"value": v}) for r, c, v in bills}, rows, complete)
+        return [out[r][0] for r, _, _ in bills], unclear
+    def test_bill_number_beats_value(self):
+        self.assertEqual(self.run_on([["A01", 5.0, ["11111111"]]], ("11111111", "R00", 310.0))[0], ["A01"])
+    def test_value_match(self):
+        self.assertEqual(self.run_on([["A0", 310.0, []]], ("1", "R00", 310.0), ("2", "R00", 99.0))[0], ["A0", "M0"])
+    def test_on_no_card_is_accepted(self):
+        self.assertEqual(self.run_on([], ("1", "R00", 310.0))[0], ["M0"])
+    def test_absence_needs_both_accounts(self):
+        self.assertEqual(self.run_on([], ("1", "R00", 310.0), complete=False)[0], ["R00"])
+    def test_unexplained_row_blocks_acceptance(self):
+        self.assertEqual(self.run_on([["R01", 250.0, []]], ("1", "R00", 310.0))[0], ["R00"])
+    def test_twins_are_not_guessed(self):
+        self.assertEqual(self.run_on([["A0", 310.0, []]], ("1", "R00", 310.0), ("2", "R00", 310.0)), (["R00", "R00"], 2))
+    def test_unsent(self):
+        self.assertEqual(self.run_on([["P", 310.0, []]], ("1", "R00", 310.0))[0], ["P"])
 
 
 if __name__ == "__main__": unittest.main()

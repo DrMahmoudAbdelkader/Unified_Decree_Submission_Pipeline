@@ -13,31 +13,59 @@ SITES = ("new", "old")
 REVIEW_CARDS = {"A01": "مراجعة — طبيب", "A02": "مراجعة — صيدلي", "A0": "مراجعة — مالي وإداري"}
 
 def cards(smc, today):
-    """{decree: [[card, invoice value], ...]} of the review cards and the returns card (card rows carry no bill number)"""
+    """{decree: [[card, invoice value or None, [numbers in the row]], ...}} of every card that lists its bills.
+    The paid card shows totals only, so it is not read. All of these are required: a missing card would look like acceptance."""
     out = {}
-    for flag in (*REVIEW_CARDS, "R01"):
+    for flag in (*REVIEW_CARDS, "P", "R01"):
         rows, total = smc.card_rows(flag, dt.date(2000, 1, 1), today)
         if len(rows) < total: raise RuntimeError(f"card {flag}: {total} bills but only {len(rows)} rows were read")
+        print(f"  card {flag}: {len(rows)} row(s)", flush=True)
         for r in rows:
-            if r.get("invoice_value") is not None: out.setdefault(str(r["decree"]), []).append([flag, float(r["invoice_value"])])
+            v = r.get("invoice_value")
+            out.setdefault(str(r["decree"]), []).append([flag, None if v is None else float(v), r.get("refs") or []])
     return out
 
-def on_cards(found, rows):
-    """A bill that was sent to review can keep its refusal status (R..) in the decree's receipt list; the review card is what
-    says where it is. Matched by decree + value, and only when the match cannot belong to another bill of the decree.
-    -> (found with those bills carrying the card's code, how many moved, how many could not be told apart)"""
-    out, moved, unclear = dict(found), 0, 0
-    same = lambda a, b: a is not None and abs(float(a) - b) < 0.005
-    for rid, (code, notes, row) in found.items():
-        value = row.get("value")
-        if not code.upper().startswith("R") or value is None: continue
-        review = sorted(f for f, v in rows if f != "R01" and same(value, v))
-        if not review: continue
-        twins = [c for c, _, r in found.values() if same(r.get("value"), float(value))]
-        free = len(review) - sum(c.upper().startswith("A") for c in twins)
-        if free < sum(c.upper().startswith("R") for c in twins) or any(f == "R01" and same(value, v) for f, v in rows):
-            unclear += 1; continue
-        out[rid] = (review[0], notes, {**row, "status": review[0], "status_text": REVIEW_CARDS[review[0]]}); moved += 1
+def on_cards(found, rows, complete=False, why=None):
+    """Where each open bill of ONE decree is now. The decree's receipt list can keep an old R../A.. status, the cards are current.
+    1. by BILL NUMBER, when the card row carries it (the value may differ: a bill on P or R01 can be edited).
+    2. by value, only when it cannot belong to another bill.
+    3. neither, and no card row of the decree is left unexplained: the bill is on no card -> accepted and paid (M0).
+    complete: the cards of BOTH accounts were read; without that nothing is concluded from absence.
+    -> (found, moved to review or accepted, left because it could not be told apart). why: Counter of reasons."""
+    out, unclear, moved = dict(found), 0, 0
+    why = Counter() if why is None else why
+    open_ = {r: v for r, v in found.items() if v[0].upper().startswith(("R", "A", "P"))}
+    left, at = list(rows), {}
+    for row in list(left):
+        for rid in open_:
+            if len(row) > 2 and rid in row[2]:
+                at[rid] = (row[0], "bill_no"); left.remove(row); break
+    by_value = {}
+    for rid, v in open_.items():
+        if rid not in at and v[2].get("value") is not None: by_value.setdefault(round(float(v[2]["value"]), 2), []).append(rid)
+    doubtful = set()
+    for value, rids in by_value.items():
+        hits = [x for x in left if x[1] is not None and abs(x[1] - value) < 0.005]
+        if not hits: continue
+        if len(hits) >= len(rids) and len({x[0] for x in hits}) == 1:
+            for rid, x in zip(rids, hits): at[rid] = (x[0], "value"); left.remove(x)
+        else:
+            doubtful.update(rids)
+            for x in hits: left.remove(x)
+    for rid, (code, notes, row) in open_.items():
+        card, how = at.get(rid, (None, None))
+        if card:
+            new = card if card != "R01" else (code if code.upper().startswith("R") else "R01")
+            label = REVIEW_CARDS.get(card) or {"P": "معلّقة لم ترسل", "R01": "مرتجعة للمستشفى"}[card]
+        elif rid in doubtful: unclear += 1; why["why_same_value_as_another_bill"] += 1; continue
+        elif code.upper().startswith("P"): why["why_unsent_not_on_a_card"] += 1; continue
+        elif not complete: why["why_cards_incomplete"] += 1; continue
+        elif left: why["why_card_row_not_matching_any_bill"] += 1; continue
+        else: new, how, label = "M0", "absence", "مقبولة ومسددة (خرجت من كل الكروت)"
+        why[f"why_{how}_{new[:1]}"] += 1
+        if new != code:
+            out[rid] = (new, notes, {**row, "status": new, "status_text": label})
+            moved += new[:1] in "AM"
     return out, moved, unclear
 
 def page(table, order, columns="*", **f):
